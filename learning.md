@@ -1,0 +1,561 @@
+# Go 学习记录 — YuriAudio2Notion-go
+
+本项目是把 Python 版的 [`YuriAudio2Notion`](./YuriAudio2Notion/) 重写为 Go 的练手项目。
+本文件用于记录学习重点、踩过的坑、出现的报错与解决方式。**只追加，不覆盖**。
+
+---
+
+## 目录
+
+- [环境与工具链](#环境与工具链)
+- [模块与包 (modules & packages)](#模块与包-modules--packages)
+- [基础语法与类型](#基础语法与类型)
+- [错误处理 (errors & panics)](#错误处理-errors--panics)
+- [并发 (goroutines & channels)](#并发-goroutines--channels)
+- [HTTP 服务端](#http-服务端)
+- [HTTP 客户端](#http-客户端)
+- [JSON 与 struct tags](#json-与-struct-tags)
+- [配置与环境变量](#配置与环境变量)
+- [日志](#日志)
+- [测试](#测试)
+- [踩坑与报错](#踩坑与报错)
+
+---
+
+## 环境与工具链
+
+> 记录 Go 版本、IDE 设置、`GOPROXY`、模块代理等。
+
+- 安装版本：`go1.26.0 windows/amd64`
+- 模块路径：`github.com/tsinglinrain/yuriaudio2notion-go`
+- 初始化命令：`go mod init github.com/tsinglinrain/yuriaudio2notion-go`（2026-04-20）
+- `GOPROXY`：`https://goproxy.cn,direct`（网络受限时设）
+- 编辑器：VS Code + 官方 **Go** 扩展（发布者 Go Team at Google）
+
+### 学到的点
+- `go mod init <path>` 只生成 `go.mod`；`go.sum` 要等有依赖、跑完 `go mod tidy` 才会出现。
+- 模块路径**通常**是仓库地址（`github.com/用户/仓库名`），即使现在还没有这个仓库——它只是一个 import 时的"全局唯一名字"。
+- 后续别的包要用本项目的代码时，import 写 `github.com/tsinglinrain/yuriaudio2notion-go/<子目录>`。
+
+### 格式化 / lint / 类型检查工具（2026-04-20）
+
+Go 的哲学：**几乎全部官方自带**，不像 Python 要攒一套 (ruff + mypy + isort)。
+
+| Python | Go |
+|---|---|
+| `ruff format` | **`gofmt`**（自带）或 **`goimports`**（顺带整理 import，推荐） |
+| `mypy`（类型检查） | **不需要** —— `go build` 就是类型检查 |
+| `ruff check` | **`go vet`**（自带基础） + **`staticcheck`**（第三方高级） |
+| `pyright`（LSP） | **`gopls`**（Go 官方 LSP） |
+| 聚合 linter | **`golangci-lint`**（大型项目才需要） |
+
+**安装（Windows 11 + VS Code）**：
+1. VS Code 装官方 **Go** 扩展（Go Team at Google 发布）
+2. 打开 `.go` 文件，弹窗提示装工具 → **Install All**
+3. 手动补装：
+   ```bash
+   go install golang.org/x/tools/gopls@latest
+   go install golang.org/x/tools/cmd/goimports@latest
+   go install honnef.co/go/tools/cmd/staticcheck@latest
+   go install github.com/go-delve/delve/cmd/dlv@latest
+   ```
+4. 确认 `%USERPROFILE%\go\bin` 在系统 PATH（`go env GOPATH` 看路径）
+
+**VS Code `settings.json` 关键配置**：
+```json
+{
+  "[go]": {
+    "editor.formatOnSave": true,
+    "editor.codeActionsOnSave": { "source.organizeImports": "explicit" }
+  },
+  "go.formatTool": "goimports",
+  "go.lintTool": "staticcheck",
+  "go.lintOnSave": "package",
+  "go.vetOnSave": "package"
+}
+```
+
+**日常命令**：
+```bash
+gofmt -w .              # 格式化，修改文件
+goimports -w .          # 格式化 + 增删 import
+go vet ./...            # 基础静态检查
+staticcheck ./...       # 高级静态检查
+go build ./...          # 编译 = 类型 + 语法检查
+```
+
+**记住两条哲学差异**：
+1. `gofmt` **零配置**——全世界 Go 代码一种风格，无争议
+2. **没有 mypy**——Go 是静态类型，编译时就查
+
+---
+
+## 模块与包 (modules & packages)
+
+- `go mod init <module-path>` 初始化模块；`module-path` 决定其他文件 `import` 时的写法。
+- `go mod tidy` 在改完 `import` 后同步 `go.mod` / `go.sum`。
+- 包名通常等于目录名；目录里所有 `.go` 文件必须 `package` 一致。
+- 大写开头的标识符是 **导出的**（其他包可见），小写开头的只对本包可见。
+
+> 与 Python 对照：Python 的"私有"是约定（`_foo`），Go 是语言强制的。
+
+### 依赖管理：Go vs Python(uv) vs C++(vcpkg)
+
+Go 的依赖管理是 **内置在 `go` 命令里**的，不像 Python 要装 `uv`、C++ 要配 `vcpkg`。
+机制叫 **Go Modules**。
+
+| 概念 | uv | vcpkg | Go |
+|---|---|---|---|
+| 项目清单 | `pyproject.toml` | `vcpkg.json` | **`go.mod`** |
+| 锁文件 | `uv.lock` | `vcpkg.json + baseline` | **`go.sum`** |
+| 安装/同步 | `uv sync` | `vcpkg install` | **`go mod tidy`** |
+| 加包 | `uv add foo` | `vcpkg add port foo` | **`go get foo@latest`** |
+| 升级 | `uv add foo --upgrade` | 改 baseline | **`go get -u foo`** |
+| 全局缓存 | `~/.cache/uv` | `vcpkg/buildtrees` | `$GOPATH/pkg/mod` |
+| 镜像源 | `--index-url` | registries | **`GOPROXY` 环境变量** |
+| 虚拟环境 | `.venv/` | — | **不需要** |
+
+常用命令：
+
+```bash
+go get github.com/x/y@v1.2.3   # 加依赖并锁版本
+go mod tidy                    # 扫描 import 同步 go.mod / go.sum
+go list -m all                 # 列依赖树（类似 uv tree）
+go mod why github.com/x/y      # 解释为什么会依赖某个包
+```
+
+国内镜像（一次设置永久生效）：
+
+```bash
+go env -w GOPROXY=https://goproxy.cn,direct
+go env -w GOSUMDB=sum.golang.google.cn
+```
+
+三条容易踩的"哲学差异"：
+
+1. **没有虚拟环境**——每个项目靠 `go.mod` 隔离，依赖按版本号共享在全局缓存里，不会有"激活/未激活"问题。
+2. **没有"安装到项目"这一步**——`go build` / `go run` 时自动从缓存取；目录里不会出现 `node_modules/` 或 `.venv/`。
+3. **Semantic Import Versioning**：v2 及以上的库，import path 必须带 `/v2`（如 `github.com/foo/bar/v2`），否则版本不会按预期解析。新手最容易在这里栽。
+
+---
+
+## 基础语法与类型
+
+> 记录在重写过程中第一次遇到的语法点。
+
+### Go 类型系统全景（2026-04-20）
+
+**A. 基本类型**
+- 布尔：`bool`
+- 整数：`int`（平台相关）、`int8/16/32/64`、`uint8/16/32/64`、`byte`(=uint8)、`rune`(=int32 Unicode 码点)
+- 浮点：`float32`、`float64`（没有裸 `float`）
+- 字符串：`string`（**不可变** UTF-8 字节序列）
+
+**B. 复合类型**
+- 数组 `[5]int` —— **定长**，长度是类型一部分，很少直接用
+- 切片 `[]int` —— **变长**，对数组的视图，日常 99% 用这个
+- 映射 `map[string]int` —— 哈希表
+- 结构体 `struct{...}` —— 字段集合
+
+> **slice ≈ Python list**，功能上几乎一模一样：变长、有序、可索引、能遍历、能 `append`。
+> `map ≈ Python dict`。
+> `struct ≈ Python dataclass/NamedTuple`（但字段类型编译期固定）。
+
+### slice 常用操作（对照 Python list）
+
+| 操作 | Python | Go |
+|---|---|---|
+| 长度 | `len(xs)` | `len(xs)` |
+| 索引 | `xs[0]` | `xs[0]` |
+| 切片 | `xs[1:3]` | `xs[1:3]` |
+| 追加 | `xs.append(x)` | `xs = append(xs, x)` ← 必须接返回值 |
+| 遍历 | `for x in xs:` | `for _, x := range xs {` |
+| 带下标 | `for i, x in enumerate(xs):` | `for i, x := range xs {` |
+| 空 | `[]` | `nil` 或 `[]int{}` |
+
+`append` 是**函数不是方法**，且必须 `xs = append(xs, v)`——因为底层数组可能扩容返回新切片。
+
+**C. 引用 / 间接类型**
+- 指针 `*T`、函数 `func(...)...`、通道 `chan T`、接口 `interface{...}`
+
+**D. 特殊**
+- `error`（内建接口）、`any`（= `interface{}`）、`nil`（零值字面量）
+
+**关键规则**：
+- 无隐式类型转换。`int32` 和 `int64` 不能互传，必须 `int64(x)`。
+- `int` 在 64 位机器上就是 int64；不明确要定宽就写 `int`。
+- 所有类型都能用 `type MyName <底层类型>` 创建新类型；`type MyName = <底层类型>` 是别名（极少用）。
+
+### 匿名 struct / 匿名 struct 切片
+
+一次性的局部数据集合可以不命名：
+
+```go
+required := []struct {
+    name string
+    dst  *string
+}{
+    {"FANJIAO_SALT", &cfg.FanjiaoSalt},
+    ...
+}
+```
+
+- `[]struct{...}` 读作"匿名 struct 的切片"。
+- 什么时候用：类型**只在一个函数里用一次**、不值得起名。
+- 什么时候起名：跨函数/跨包、或者语义上有重复概念——就 `type Foo struct {...}`。
+
+**为什么这里用切片而不是 `map[string]*string`**：切片**保序**，map 遍历顺序随机。要给用户报"缺失了哪些 env"时，保序能让错误信息稳定可复现。
+
+---
+
+### 填充式 API —— 指针参数作"输出"（2026-04-20）
+
+Go 所有参数都是**值传递**（struct 会整体拷贝）。想让函数改调用者的变量：**传指针**。
+
+```go
+var env envelope[Album]
+c.fetch(ctx, url, query, &env)   // &env 传地址，fetch 内部能写回 env
+```
+
+`fetch` 函数签名是 `(out any) error`：返回 `error`，产出通过指针参数写回。Go stdlib 到处是这种模式：
+- `json.Unmarshal(data, &v)`
+- `json.Decoder.Decode(&v)`
+- `sql.Rows.Scan(&a, &b)`
+- `xml.Unmarshal`、`gob.Decoder.Decode`
+
+**硬规则**：这类 `any` 参数**必须传指针**，传值会返回 `non-pointer` 错误。
+
+**Python 对照**：Python 的 dict/list 天然引用传递，"output param" 无感；Go 必须显式 `&`。
+
+---
+
+### 指针与 `&` 取地址（2026-04-20）
+
+`&Config{...}` = **先用 struct 字面量造一个 Config 值，再用 `&` 取它的地址**，结果是 `*Config`。
+
+三种等价写法，**写法 1 是最常用的**：
+
+```go
+cfg := &Config{Env: "dev"}         // 1. &struct字面量 ← 最常用
+var tmp = Config{Env: "dev"}
+cfg := &tmp                         // 2. 先声明值，再取地址
+cfg := new(Config)                  // 3. new 返回 *Config（零值），字段另外赋
+cfg.Env = "dev"
+```
+
+**什么时候返回/传指针**：
+- 需要表达"没有对象"（用 `nil`）
+- struct 较大，避免拷贝
+- 构造函数 `New() / Load() / Open()` 惯例返回 `*T`
+- 需要修改对象
+
+**Go 指针的三条安全特性**（比 C 安全，比 Python 可控）：
+1. 没有指针算术（不能 `p++`）
+2. GC 管生命周期，不用 `free`
+3. 编译器**逃逸分析**决定对象放堆还是栈：`&Config{}` 没逃出函数 → 可能直接栈分配；被返回或存到全局 → 放堆。自动完成，无感。
+
+Python 对照：Python 所有对象都是引用，相当于 Go "永远传指针"；Go 让你自己选。
+
+---
+
+### 第一次写 `main.go` 学到的（2026-04-20）
+
+- **`package main` 是入口包**，名字固定；其他包名通常等于所在目录名。
+- **`func main()` 是入口函数**，没有参数、没有返回值。一个程序里只能有一个。
+- **类型写在变量后面**：`func f(w http.ResponseWriter, r *http.Request)`，和 C/Python/TS 的"类型在前/冒号后"反着。
+- **`*` 是指针**：`*http.Request` = 指向 `http.Request` 的指针。Go 的指针没有 C 的指针算术，安全得多。
+- **`:=` 短变量声明**（仅首次出现时用，自动推断类型）；后续赋值用 `=`。
+  ```go
+  addr := ":5050"   // 等价于 var addr string = ":5050"
+  addr = ":6060"    // 重新赋值用 =
+  ```
+  **三种等价写法**：
+  ```go
+  var startTime time.Time = time.Now()  // 完整：var + 类型 + 初值
+  var startTime = time.Now()            // 省类型：编译器从右边推断
+  startTime := time.Now()               // 短声明：连 var 都省 ← 最常用
+  ```
+  **`:=` 的 4 条规则**：
+  1. 只能在**函数内部**用；包级别变量必须写 `var`。
+  2. 第一次出现时用；同一个变量第二次赋值用 `=`，否则报 `no new variables on left side of :=`。
+  3. 类型一旦定下来不能换（静态类型）。
+  4. 多返回值时只要左边**至少有一个新变量**就合法——这是 `:=` 最常见的用法：
+     ```go
+     v, err := doA()
+     w, err := doB()   // w 新、err 复用，OK
+     ```
+  > Go 仍然是**强静态类型**，类型只是被推断了，不是没有。约等于 C++ 的 `auto x = ...`。
+- **`if` 可带初始化语句**，是 Go 最常见的写法之一；`err` 的作用域被限制在 `if` 块内：
+  ```go
+  if err := http.ListenAndServe(addr, nil); err != nil {
+      log.Fatal(err)
+  }
+  ```
+- **`import` 用括号一组写**；标准库直接写名字（如 `"net/http"`），第三方写完整 import path。
+- **没用到的 import 或变量编译会报错**——Go 强制要求干净，不像 Python 会容忍。
+
+### 函数是一等公民 / 匿名函数
+
+- Go 的函数可以**当值传递**、当返回值、赋给变量。和 Python 一样。
+- **匿名函数**：去掉函数名直接写：
+  ```go
+  mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+      fmt.Fprintln(w, "hi")
+  })
+  ```
+  比 Python `lambda` 强——可以多行、任意语句、不限于一个表达式。
+- 匿名函数还能**捕获外层变量**（闭包），见上面 `/health` handler 捕获 `startTime` 的例子。
+
+### handler 参数 `w` 和 `r`
+
+- `w` 和 `r` 是**形参名**，叫什么都行；但 Go 圈约定就这两个名字，换了能跑但不像 Go 代码。
+- `w http.ResponseWriter`：接口类型，**不带 `*`**——接口本身就是引用语义。代表"任何能往响应里写东西的对象"。
+- `r *http.Request`：struct 指针，**带 `*`**——避免每次请求拷贝一大坨字段。
+- handler 签名是 `net/http` 写死的：`func(http.ResponseWriter, *http.Request)`，类型/顺序不能动，否则 `mux.HandleFunc` 编译不过。
+
+---
+
+## 错误处理 (errors & panics)
+
+- Go 没有异常；函数通过 **多返回值** 返回 `(value, error)`。
+- 习惯写法：
+  ```go
+  v, err := doSomething()
+  if err != nil {
+      return fmt.Errorf("doSomething: %w", err)
+  }
+  ```
+- `%w` 包装错误，调用方可用 `errors.Is` / `errors.As` 解包。
+- `panic` 只用于"不可能发生"的情况；正常错误一律用 `error`。
+
+> 与 Python 对照：Python 的 `try/except` → Go 的"if err != nil"。
+
+### 多返回值与 `(T, error)` 惯例（2026-04-20）
+
+函数签名里 `func Load() (*Config, error)` 的 `(*Config, error)` 就是返回值类型列表。
+
+- **Go 原生支持多返回值**，不是像 Python 那样打包成 tuple。
+  ```go
+  cfg, err := config.Load()   // 两个独立变量，不是拆包一个 tuple
+  ```
+- **返回值个数的括号规则**：
+  | 个数 | 写法 |
+  |---|---|
+  | 0 | 省略 |
+  | 1，未命名 | `func f() int` |
+  | 1，命名 | `func f() (n int)` ← 括号必需 |
+  | ≥2 | `func f() (int, error)` ← 括号必需 |
+
+- **铁律**：`error` 永远是**最后**一个返回值；err 非 nil 时其他返回值当作无效。
+- **为什么返回 `*Config` 而不是 `Config`**：
+  1. 出错时 `return nil, err` 能明确表示"无对象"——值类型返回不了 nil
+  2. 避免大 struct 拷贝（指针永远 8 字节）
+  3. Go 惯例：`New() / Load() / Open()` 这类构造函数几乎都返回 `(*T, error)`
+
+### `error` 是内建接口
+
+```go
+type error interface {
+    Error() string
+}
+```
+
+任何实现了 `Error() string` 的类型都能当 error。`nil` 是"无错误"值。
+`fmt.Errorf("boom: %w", cause)` 是最常用的构造方式，`%w` 支持错误包装。
+
+---
+
+## 并发 (goroutines & channels)
+
+- `go f()` 启动一个 goroutine（极轻量）。
+- channel 用于同步与传值；`ctx context.Context` 用于取消。
+- 批量并发并收集错误用 `golang.org/x/sync/errgroup`：
+  ```go
+  g, ctx := errgroup.WithContext(ctx)
+  for _, u := range urls {
+      u := u
+      g.Go(func() error { return process(ctx, u) })
+  }
+  if err := g.Wait(); err != nil { ... }
+  ```
+
+> 与 Python 对照：`asyncio.gather` ≈ `errgroup.Group.Wait`，但 Go 不需要 `async/await` 关键字。
+
+---
+
+## HTTP 服务端
+
+> 在改写 `app/api/routes.py` 时记录。
+
+### 阶段 1：标准库 `net/http`（2026-04-20）
+
+最小可运行服务三件套：
+
+```go
+mux := http.NewServeMux()
+mux.HandleFunc("/path", handler)
+srv := &http.Server{Addr: ":5050", Handler: mux, /* 超时 */}
+srv.ListenAndServe()
+```
+
+- handler 签名固定：`func(w http.ResponseWriter, r *http.Request)`
+  - `w`：往响应里写。`fmt.Fprintln(w, "...")` 写文本；`json.NewEncoder(w).Encode(v)` 写 JSON。
+  - `r`：请求对象（URL、header、body）。
+  - **没有返回值**——出错改 `w.WriteHeader(...)` + 写 body，不是 `return error`。
+- `ListenAndServe` 是阻塞的，正常永不返回；返回必然出错，惯用 `log.Fatal(err)` 包。
+
+### 三个 Go 惯用法 vs Python 直觉
+
+| 场景 | "看着能跑"的写法 | 惯用 Go |
+|---|---|---|
+| 路由注册 | `http.HandleFunc("/", h)`（写进全局 `DefaultServeMux`） | `mux := http.NewServeMux()` 自己持有 |
+| 启动服务 | `http.ListenAndServe(":5050", mux)` | `&http.Server{Addr, Handler, ReadTimeout, WriteTimeout, IdleTimeout}` |
+| handler 要访问外部状态（如 `startTime`） | 提成包级变量 | **闭包**：在 `main()` 里写匿名函数，自然捕获局部变量 |
+
+**为什么避开全局 `DefaultServeMux`**：它是包级全局变量，任何 import 了 `net/http` 的依赖都能往里塞路由（包括标准库的 `net/http/pprof`）——测试和审计都很难。
+
+**为什么必须设超时**：默认 `http.Server` 没超时，一个慢客户端能挂住连接耗尽资源。三件套：`ReadTimeout`、`WriteTimeout`、`IdleTimeout`。
+
+### `encoding/json` 第一次用（2026-04-20）
+
+- struct 字段**必须大写开头**才能被序列化——小写字段对 JSON 包不可见，输出会缺字段。
+- 字段名转换用 **struct tag**：`` `json:"status"` ``（反引号包起来，不是双引号）。
+- 写 JSON 响应推荐 **流式写法**，不要先 `json.Marshal` 再 `w.Write`：
+  ```go
+  w.Header().Set("Content-Type", "application/json; charset=utf-8")
+  json.NewEncoder(w).Encode(resp)
+  ```
+  少一次内存拷贝，且 `Encoder` 自动在末尾加换行。
+
+### 版本号常量
+
+- Python 版要花一个函数 `_detect_version()` 去读 `pyproject.toml`——因为 Python 元信息和源码分离。
+- Go 直接 `const appVersion = "0.1.0"`。如果要 build 时注入：
+  ```bash
+  go build -ldflags "-X main.appVersion=$(git describe --tags)" ./cmd/server
+  ```
+  `-X` 在链接期把指定包的字符串变量改写成新值。
+
+---
+
+## HTTP 客户端
+
+> 在改写 `app/clients/fanjiao.py` 时记录。
+
+- 复用一个 `*http.Client`（带 `Timeout`），不要每次新建。
+- 默认 `http.Client{}` 没有超时，**生产代码必须设置 Timeout**。
+- _待补充：MD5 签名、Header 设置、URL 构造_
+
+---
+
+## JSON 与 struct tags
+
+> 在改写 Pydantic 模型时记录。
+
+- struct tag：``json:"field_name,omitempty"``
+- 字段必须 **大写开头** 才能被 `encoding/json` 序列化/反序列化（导出）。
+- 可选字段用指针（`*string`）或 `omitempty`，区分"零值"与"未设置"。
+
+### 反序列化到嵌套 struct（2026-04-20）
+
+**基本规则**：
+- 反引号 struct tag `` `json:"xxx"` `` 定义 JSON 键 ↔ struct 字段的映射
+- **多余字段自动忽略**（Go 默认宽松；Pydantic 默认严格——对立）
+- **缺失字段填零值**（int→0, string→"", 指针→nil, slice→nil）
+- 区分"缺失"和"零值"：用指针（`*string`），`nil` 表示缺失
+
+**`time.Time` 直接接 RFC3339**：
+```go
+PublishDate time.Time `json:"publish_date"`  // "2026-04-20T10:11:22+08:00" 自动解析
+```
+非标准格式需自定义类型并实现 `UnmarshalJSON`。
+
+### 给 struct 加方法表达业务语义
+
+API 返回的原始 0/1 不要让调用方直接比：
+```go
+func (a *Album) IsFinished() bool { return a.IsOver == 1 }
+```
+调用方写 `album.IsFinished()` 而不是 `album.IsOver == 1`。小成本，代码更自解释。
+
+### 泛型 envelope 处理共用响应外壳
+
+Fanjiao 三接口都是 `{code, message, data}`，只 `data` 类型不同：
+
+```go
+type envelope[T any] struct {
+    Code    int    `json:"code"`
+    Message string `json:"message"`
+    Data    T      `json:"data"`
+}
+
+var env envelope[Album]    // Data 是 Album
+```
+
+Go 1.18+ 泛型。没泛型时只能 `data any` 后强转，丑且不安全。
+
+**实例化语法**：`envelope[Album]` 把类型参数 `T` 替换成 `Album`，等价于展开后的具体类型。类比：`[]int`、`map[string]int` 都是这种"类型工厂"的表达方式。
+
+### struct 像"过滤模板"——只保留声明过的字段
+
+`json.Decode` 解码时：
+- JSON 有、struct 有 → 填进去
+- JSON 有、struct **没** → **丢掉**（默认宽松，不报错）
+- JSON 没、struct 有 → 填**零值**（`int=0` / `string=""` / `slice=nil` / `time.Time=0001-01-01...`）
+
+想改成 Pydantic 那种"多余字段报错"的严格模式：
+```go
+dec := json.NewDecoder(r)
+dec.DisallowUnknownFields()
+```
+
+**区分"JSON 里字段缺失"和"值是零"**：字段声明成指针（`*int`），`nil` 表示缺失，`*p == 0` 表示真实零值。
+
+### 客户端惯例：只返回业务数据，不返回 envelope
+
+```go
+func (c *Client) FetchAlbum(...) (*Album, error) {
+    var env envelope[Album]
+    c.fetch(..., &env)
+    if env.Code != 0 { return nil, fmt.Errorf(...) }
+    return &env.Data, nil
+}
+```
+协议细节（code/message 判别）封装在客户端内部；上层调用者只看业务数据 or error。
+
+---
+
+## 配置与环境变量
+
+- 读 `.env`：`github.com/joho/godotenv`，`godotenv.Load()`。
+- 取值：`os.Getenv("KEY")`，建议在启动时读一次填进 `Config` 结构体，避免每次 `os.Getenv`。
+- 与 Python 不同：Python 版用 `@property` 在每次访问时校验；Go 版建议在启动时一次性校验，缺失即 `log.Fatal`。
+
+---
+
+## 日志
+
+- 优先用标准库 `log/slog`（结构化日志，Go 1.21+）。
+- 不要用 `fmt.Println` 当日志。
+
+---
+
+## 测试
+
+- 文件名必须以 `_test.go` 结尾。
+- 测试函数签名：`func TestXxx(t *testing.T)`。
+- `go test ./...` 跑所有；`go test -run TestName ./pkg` 跑单个；`-v` 看详细。
+- 表驱动测试 (table-driven test) 是 Go 的惯用法，参考改写 `tests/test_description_audio_parser.py` 时使用。
+
+---
+
+## 踩坑与报错
+
+> 模板：
+> - **日期**：YYYY-MM-DD
+> - **场景**：在做什么
+> - **报错**：原始报错文本
+> - **原因**：为什么会这样
+> - **解决**：怎么修的 / 学到的规则
+
+---

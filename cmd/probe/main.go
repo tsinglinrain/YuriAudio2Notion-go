@@ -1,0 +1,47 @@
+// probe 是一个本地调试小工具：直接调用 Fanjiao API 并把响应打印到 stdout。
+// 用法：go run ./cmd/probe <album_id>
+//
+// 目的是在还没接上 Notion / webhook 的阶段，单独验证 Fanjiao 客户端。
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"os"
+	"time"
+
+	"github.com/tsinglinrain/yuriaudio2notion-go/internal/config"
+	"github.com/tsinglinrain/yuriaudio2notion-go/internal/fanjiao"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		log.Fatalf("usage: probe <album_id>")
+	}
+	albumID := os.Args[1]
+
+	cfg, err := config.Load()
+	if err != nil {
+		log.Fatalf("load config: %v", err)
+	}
+
+	client := fanjiao.New(cfg)
+
+	// 整个命令的硬超时，独立于 httpClient 内部超时。
+	// 按 Ctrl+C 或超时都会通过 ctx 传到 HTTP 请求，请求会被取消。
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	data, err := client.FetchAlbum(ctx, albumID)
+	if err != nil {
+		log.Fatalf("fetch album: %v", err)
+	}
+
+	pretty, err := json.MarshalIndent(data, "", "  ")
+	if err != nil {
+		log.Fatalf("marshal response: %v", err)
+	}
+	fmt.Println(string(pretty))
+}
