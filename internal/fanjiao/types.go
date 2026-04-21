@@ -28,6 +28,20 @@ type Album struct {
 	Tags            AlbumTags `json:"tags"`
 }
 
+type CVList struct {
+	CVs   []CV `json:"cv_list"` // 字段为 CVs, tag 是cv_list
+	Total int  `json:"total"`
+}
+
+type CV struct {
+	Name     string `json:"name"`
+	RoleName string `json:"role_name"`
+	CVType   int    `json:"cv_type"` // cv_type == 1, 主役; 2, 协役
+}
+
+// IsMain 是否主役（把业务语义包一层，调用方不用记 1/2 的含义）。
+func (c *CV) IsMain() bool { return c.CVType == 1 }
+
 // AlbumTags 聚合三类标签。rank_tag 目前不用，暂不声明。
 type AlbumTags struct {
 	ContentTag []Tag `json:"content_tag"`

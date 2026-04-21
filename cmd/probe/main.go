@@ -44,4 +44,17 @@ func main() {
 		log.Fatalf("marshal response: %v", err)
 	}
 	fmt.Println(string(pretty))
+
+	fmt.Println("--------------")
+	// CV fetch
+	cvs, err := client.FetchCV(ctx, albumID)
+	if err != nil {
+		log.Fatalf("fetch cv: %v", err)
+	}
+
+	pretty_cv, err := json.MarshalIndent(cvs, "", "  ")
+	if err != nil {
+		log.Fatalf("marshal response: %v", err)
+	}
+	fmt.Println(string(pretty_cv))
 }

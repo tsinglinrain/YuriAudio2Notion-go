@@ -55,6 +55,20 @@ func (c *Client) FetchAlbum(ctx context.Context, albumID string) (*Album, error)
 	return &env.Data, nil
 }
 
+// FetchCV 获取专辑数据。
+func (c *Client) FetchCV(ctx context.Context, albumID string) ([]CV, error) {
+	query := fmt.Sprintf("album_id=%s&from=H5", albumID)
+
+	var env envelope[CVList]
+	if err := c.fetch(ctx, c.cvURL, query, &env); err != nil {
+		return nil, err
+	}
+	if env.Code != 0 {
+		return nil, fmt.Errorf("fanjiao cv code=%d message=%q", env.Code, env.Message)
+	}
+	return env.Data.CVs, nil
+}
+
 // sign 生成 Fanjiao 约定的请求签名：md5(query + salt) 的 32 位小写 hex。
 func (c *Client) sign(query string) string {
 	sum := md5.Sum([]byte(query + c.salt))
