@@ -39,6 +39,21 @@ type CV struct {
 	CVType   int    `json:"cv_type"` // cv_type == 1, 主役; 2, 协役
 }
 
+type AudioList struct {
+	Audios []Audio `json:"audios_list"`
+}
+
+type Audio struct {
+	AudioID     int       `json:"audio_id"`
+	Name        string    `json:"name"`
+	Description string    `json:"description"`
+	Cover       string    `json:"cover"`
+	Square      string    `json:"square"`
+	PublishDate time.Time `json:"publish_date"`
+	Play        int       `json:"play"`
+	Subtitle    string    `json:"subtitle"`
+}
+
 // IsMain 是否主役（把业务语义包一层，调用方不用记 1/2 的含义）。
 func (c *CV) IsMain() bool { return c.CVType == 1 }
 

@@ -10,12 +10,14 @@
 - [环境与工具链](#环境与工具链)
 - [模块与包 (modules & packages)](#模块与包-modules--packages)
 - [基础语法与类型](#基础语法与类型)
+- [类型系统与面向对象](#类型系统与面向对象)
 - [错误处理 (errors & panics)](#错误处理-errors--panics)
 - [并发 (goroutines & channels)](#并发-goroutines--channels)
 - [HTTP 服务端](#http-服务端)
 - [HTTP 客户端](#http-客户端)
 - [JSON 与 struct tags](#json-与-struct-tags)
 - [配置与环境变量](#配置与环境变量)
+- [分层与职责](#分层与职责)
 - [日志](#日志)
 - [测试](#测试)
 - [踩坑与报错](#踩坑与报错)
@@ -361,6 +363,115 @@ Python 对照：Python 所有对象都是引用，相当于 Go "永远传指针"
 
 ---
 
+## 类型系统与面向对象
+
+> Go **没有类、没有继承**——这是它最激进的设计选择之一。来自 Python / C++ 的人最容易在这里卡住。（2026-04-22）
+
+### Go 的"类" = struct + method
+
+数据和行为**分开声明**，用 receiver 绑定：
+
+```go
+// 数据
+type Client struct {
+    httpClient *http.Client
+    salt       string
+}
+
+// 行为——(c *Client) 就是 receiver，相当于 Python 的 self
+func (c *Client) FetchAlbum(ctx context.Context, id string) (*Album, error) {
+    // c.httpClient / c.salt 就能访问
+}
+```
+
+| Python | Go |
+|---|---|
+| `class Client:` | `type Client struct { ... }` |
+| `def method(self, x):` | `func (c *Client) Method(x T)` |
+| `self.field` | `c.field` |
+| `__init__` | 工厂函数 `func New(...) *Client` |
+| `_private_method` | 方法/字段首字母小写 |
+| `public_method` | 方法/字段首字母大写 |
+
+**Receiver 命名**：短名字（1–2 字母），通常是类型首字母——`(c *Client)`、`(a *Album)`、`(d *Description)`。**不要写 `self` / `this`**。
+
+### 指针 receiver vs 值 receiver
+
+```go
+func (c *Client) X()  // 指针 receiver：可修改 c 的字段；大 struct 不拷贝
+func (c Client) X()   // 值 receiver：拿到拷贝；小类型（time.Time）才用
+```
+
+**规则**：
+- 方法要修改 struct 字段 → 必须指针 receiver。
+- struct 字段多 / 大 → 指针 receiver（避免拷贝）。
+- **同一个类型的所有方法 receiver 风格要统一**，别一半指针一半值。
+- 绝大多数业务类型（`Client`、`Server`、`Album`）都用指针 receiver。
+
+### 没有继承，只有组合（embedding）
+
+Python 的 `class SubClient(BaseClient)` 在 Go 里**写不出来**。两种替代：
+
+**1. Embedding（匿名字段嵌入）——语法像继承，语义是"has-a"**：
+
+```go
+type Base struct { httpClient *http.Client }
+func (b *Base) fetch(...) { ... }
+
+type AlbumClient struct {
+    Base              // 匿名嵌入（字段名就叫 Base）
+    albumURL string
+}
+
+var a AlbumClient
+a.fetch(...)          // 编译器自动转发到 a.Base.fetch(...)
+```
+
+**不是继承**：没有虚函数、没有多态、没有 `super.xxx()`。只是 Go 帮你把 `a.Base.fetch()` 的 `.Base` 省掉了。
+
+**2. 扁平化（更 Go，推荐）**：
+
+既然只是数据不同（三个 baseURL），就合成**一个** struct + 字段区分：
+
+```go
+type Client struct {
+    httpClient *http.Client
+    albumURL, cvURL, audioURL string
+    salt       string
+}
+func (c *Client) FetchAlbum(...) { ... }
+func (c *Client) FetchCV(...)    { ... }
+func (c *Client) FetchAudios(...){ ... }
+```
+
+Python 版三个子类（Album / CV / Audio Client）到 Go 就合成一个 `Client`——**这不是偷懒没抽象，这就是 Go 惯例**。
+
+### 多态靠 interface，不靠继承
+
+Go 的 interface **隐式满足**：方法签名对上就算实现，不需要 `implements` / `extends`。
+
+```go
+type Fetcher interface {
+    Fetch(ctx context.Context, id string) ([]byte, error)
+}
+
+// Client 没声明"我实现 Fetcher"——只要有匹配方法就行
+var f Fetcher = &Client{...}
+```
+
+这叫 **structural typing** / 鸭子类型。测试要 mock 某个依赖？定义一个 interface，业务代码依赖 interface，测试里塞 fake 实现即可——比继承解耦得多。
+
+### "不是所有函数都要挂成方法"
+
+这是 Python 思维最容易入脑的一点。Python 里所有逻辑都挂在 `class` 下，因为"class 是命名空间"。Go 里**包 (package) 才是命名空间**，所以：
+
+- 一个函数只是读参数、返回结果、**不读写 struct 状态** → 写成**普通函数**，不要挂方法。
+- 多个函数围绕同一份状态操作（如 `Client` 的 httpClient / salt） → 挂成方法。
+
+例：parser 类的所有 `_extract_xxx(self)` 在 Python 里必须挂方法（因为要读 `self.additional_info`）。Go 里直接 `extractXxx(additional string) int`——纯函数，更简单。最终的结果容器 `Description struct` 不需要是"有方法的类"，只是数据聚合。
+
+---
+
 ## 错误处理 (errors & panics)
 
 - Go 没有异常；函数通过 **多返回值** 返回 `(value, error)`。
@@ -576,6 +687,62 @@ func (c *Client) FetchAlbum(...) (*Album, error) {
 - 读 `.env`：`github.com/joho/godotenv`，`godotenv.Load()`。
 - 取值：`os.Getenv("KEY")`，建议在启动时读一次填进 `Config` 结构体，避免每次 `os.Getenv`。
 - 与 Python 不同：Python 版用 `@property` 在每次访问时校验；Go 版建议在启动时一次性校验，缺失即 `log.Fatal`。
+
+---
+
+## 分层与职责
+
+> 改写 Fanjiao audio 时总结（2026-04-22）。
+
+**原则**：client 层只负责和 API 讲话（一个方法 ↔ 一个 endpoint，返回 API 原样给的东西），业务筛选/组合放上一层（service 或独立 helper）。
+
+### 为什么 `FetchAudios` 不按 `audio_id` 筛选
+
+Fanjiao 的 `/audio` 接口不支持按 ID 过滤，返回的是整张专辑下所有音频（预告 / 主题曲 / 正片混在一起）。Python 版的分层是这样：
+
+| 层 | 职责 |
+|---|---|
+| `FanjiaoAudioClient.fetch_audio(album_id)` | 发请求，返回 raw dict |
+| `FanjiaoAudioService._extract_audio_data(raw, audio_id)` | 按 id 筛出目标那一集 |
+
+client 保持对称（`FetchAlbum` / `FetchCV` / `FetchAudios` 风格统一），业务逻辑（"我只要其中一集"）是上层调用方的事。
+
+### Go 里的对应实现
+
+```go
+// client.go —— 只发请求，返回 API 原样的列表
+func (c *Client) FetchAudios(ctx context.Context, albumID string) ([]Audio, error) { ... }
+
+// audio.go / types.go —— 筛选 helper
+func FindAudio(audios []Audio, audioID int) (*Audio, bool) {
+    for i := range audios {
+        if audios[i].AudioID == audioID {
+            return &audios[i], true
+        }
+    }
+    return nil, false
+}
+```
+
+**三个要点**：
+
+1. **`for i := range audios` 而非 `for _, a := range audios`**——`range` 出来的 `a` 是**副本**，`&a` 指向副本（且每轮被覆盖），不是切片里的原元素。要返回切片内元素的指针必须 `&audios[i]`。
+2. **`(T, bool)` 查找签名**是 Go 惯用法，跟 `v, ok := m[k]`、`v, ok := x.(T)` 一致：
+   ```go
+   audio, ok := fanjiao.FindAudio(audios, 117658)
+   if !ok { /* 没找到 */ }
+   ```
+3. **"未找到"不是 error**：找不到是正常业务结果，用 `ok=false` 表达；真的出错（网络挂了、JSON 解析失败）才返回 `error`。混用会让调用方分不清"系统错"和"数据没有"。
+
+### 什么时候再抽一层 service
+
+client 上层现在只有 `cmd/probe` 一个调用方，裸调 + 就地筛选够用。等到出现下列情况，再抽 `internal/fanjiao/service.go`（对应 Python 的 `app/services/`）：
+
+- 多个 endpoint 要**并发**拉（Album + CV + Audios 一起上，用 `errgroup`）
+- 有**组合逻辑**（拉完 Album 还要跑 description 解析，合并成一个聚合对象返给上层）
+- 单元测试想对 client 打桩（service 接受 interface，测试里塞 fake）
+
+YAGNI——没这些需求前不要提前抽。
 
 ---
 

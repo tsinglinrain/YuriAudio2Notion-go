@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strconv"
 	"time"
 
 	"github.com/tsinglinrain/yuriaudio2notion-go/internal/config"
@@ -17,10 +18,12 @@ import (
 )
 
 func main() {
-	if len(os.Args) < 2 {
+	if len(os.Args) < 3 {
 		log.Fatalf("usage: probe <album_id>")
 	}
 	albumID := os.Args[1]
+	audioID := os.Args[2]
+	audioIDInt, _ := strconv.Atoi(audioID)
 
 	cfg, err := config.Load()
 	if err != nil {
@@ -57,4 +60,15 @@ func main() {
 		log.Fatalf("marshal response: %v", err)
 	}
 	fmt.Println(string(pretty_cv))
+
+	audios, err := client.FetchAudios(ctx, albumID)
+	audio, ok := fanjiao.FindAudio(audios, audioIDInt) // 需要再接一个 CLI 参数，strconv.Atoi 转 int
+	if !ok {
+		log.Fatalf("audio %d not found", audioIDInt)
+	}
+	pretty_audio, err := json.MarshalIndent(audio, "", "  ")
+	if err != nil {
+		log.Fatalf("marshal response: %v", err)
+	}
+	fmt.Println(string(pretty_audio))
 }
