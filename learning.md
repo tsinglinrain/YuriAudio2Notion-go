@@ -755,10 +755,101 @@ YAGNI——没这些需求前不要提前抽。
 
 ## 测试
 
-- 文件名必须以 `_test.go` 结尾。
-- 测试函数签名：`func TestXxx(t *testing.T)`。
-- `go test ./...` 跑所有；`go test -run TestName ./pkg` 跑单个；`-v` 看详细。
-- 表驱动测试 (table-driven test) 是 Go 的惯用法，参考改写 `tests/test_description_audio_parser.py` 时使用。
+> 在写 `description_test.go` 时总结（2026-04-22）。
+
+### Go 测试是**内置**的，不装任何包
+
+```bash
+go test ./...                                 # 所有包
+go test -v ./internal/fanjiao                 # verbose
+go test -v -run TestParseDescription ./...    # 只跑某个 Test 函数
+go test -v -run "TestParseDescription/空" ./...# 只跑某个子测试（支持前缀匹配）
+go test -cover ./...                          # 覆盖率
+go test -coverprofile=cover.out ./... && go tool cover -html=cover.out  # HTML 报告
+```
+
+对比 Python：`pytest` 是**第三方**，`testing` 包是 Go **stdlib**。不要一上来就装 `testify`——Go 圈默认鼓励手写 `if got != want { t.Errorf(...) }`，啰嗦是故意的。
+
+### 文件和函数约定
+
+- **文件名**：`xxx_test.go`（后缀，不是前缀）。测试文件和被测文件同目录。
+- **package 选择**：
+  - `package fanjiao`（同包，white-box）——能访问未导出函数，如 `splitDescription`。
+  - `package fanjiao_test`（外部包，black-box）——只能用导出 API。放在同目录，编译成独立 test binary。
+  - 绝大多数单元测试用同包写法。
+- **函数签名**：`func TestXxx(t *testing.T)`——`Test` 前缀 + 大写首字母，参数固定 `*testing.T`。
+- 其他特殊前缀：`BenchmarkXxx(b *testing.B)` 基准、`ExampleXxx()` 可执行文档、`FuzzXxx(f *testing.F)` 模糊测试。
+
+### 失败 API
+
+| API | 行为 |
+|---|---|
+| `t.Errorf(fmt, args...)` | 记录失败，**继续跑**后面的断言（多字段断言的默认选择） |
+| `t.Fatalf(fmt, args...)` | 记录失败，**停**这个子测试（前置不满足、再跑会 panic 时用） |
+| `t.Logf(fmt, args...)` | 只打日志，不算失败 |
+| `t.Skipf(fmt, args...)` | 标记跳过（环境不满足时） |
+
+没有 Python 那种 `assert got == want` 自动 diff——得自己写 `t.Errorf("X = %q, want %q", got, want)`。格式动词：
+
+- `%q` —— 带引号字符串，**一定要区分空格/换行时用**
+- `%d` —— 整数
+- `%v` —— 默认格式
+- `%#v` —— Go 语法表示（slice/map 显示成源代码形式）
+- `%+v` —— struct 带字段名
+
+### 比较
+
+- 基础类型：`==` / `!=`。
+- slice / map / 含 slice 的 struct：**不能直接 `==`**（编译报错或比指针），用 `reflect.DeepEqual(a, b)`。
+- 想要富 diff：第三方 `github.com/google/go-cmp/cmp`——大型项目才值得引入。
+
+### 表驱动（table-driven test）—— Go 的事实标准
+
+```go
+tests := []struct {
+    name string
+    in   string
+    want int
+}{
+    {"正剧共5集", "正剧共5集", 5},
+    {"中文数字", "正剧共十二集", 12},
+}
+for _, tc := range tests {
+    t.Run(tc.name, func(t *testing.T) {
+        if got := fn(tc.in); got != tc.want {
+            t.Errorf("fn(%q) = %d, want %d", tc.in, got, tc.want)
+        }
+    })
+}
+```
+
+**要点**：
+- `t.Run("子名", func(t *testing.T){...})` 起子测试——日志带名字，`-run 父/子` 精确定位。
+- 新增用例只改 `tests` 切片，不改循环体——这是惯用法的核心价值。
+- **用 `[]struct{}` 而不是 `map[string]...`**：map 的 iteration order 随机，会导致失败时输出顺序不稳定，难 diff。
+
+### 读测试输出
+
+```
+=== RUN   TestExtractEpisodeCount              # 父测试开始
+=== RUN   TestExtractEpisodeCount/正剧共5集    # 子测试开始（t.Run 起的）
+    description_test.go:102: extractEpisodeCount("正剧共三十五集") = 18, want 0
+                         └─ 文件:行号 + t.Errorf 格式化后的消息
+--- FAIL: TestExtractEpisodeCount (0.00s)      # 父测试结果（有子失败 → 父也 FAIL）
+    --- PASS: TestExtractEpisodeCount/正剧共5集 (0.00s)
+    --- FAIL: TestExtractEpisodeCount/正剧共三十五集 (0.00s)
+FAIL                                            # 整个 package 失败
+FAIL    github.com/.../internal/fanjiao   0.494s   # 包路径 + 耗时
+FAIL                                            # 整个 go test 命令的退出码（≠0）
+```
+
+### setup / teardown
+
+没有 `@pytest.fixture`，用更朴素的三件套：
+
+- **局部变量**：测试函数顶上 `client := fanjiao.New(...)` 就行。
+- **`t.Cleanup(func(){...})`**：注册结束时执行的清理函数，替代 teardown。`t.TempDir()` 自动配合 cleanup 删临时目录。
+- **`func TestMain(m *testing.M)`**：整个包级别的 setup/teardown——少用。
 
 ---
 
