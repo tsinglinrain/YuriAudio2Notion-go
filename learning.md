@@ -817,19 +817,180 @@ type error interface {
 
 ## 并发 (goroutines & channels)
 
-- `go f()` 启动一个 goroutine（极轻量）。
-- channel 用于同步与传值；`ctx context.Context` 用于取消。
-- 批量并发并收集错误用 `golang.org/x/sync/errgroup`：
-  ```go
-  g, ctx := errgroup.WithContext(ctx)
-  for _, u := range urls {
-      u := u
-      g.Go(func() error { return process(ctx, u) })
-  }
-  if err := g.Wait(); err != nil { ... }
-  ```
+> 在做 FanjiaoService 并发拉取和 server 优雅退出时总结（2026-04-22）。
 
-> 与 Python 对照：`asyncio.gather` ≈ `errgroup.Group.Wait`，但 Go 不需要 `async/await` 关键字。
+### 并发 ≠ 多线程 ≠ 多进程
+
+| 概念 | 本质 | Go 里的体现 |
+|---|---|---|
+| **并发 (concurrency)** | 结构上多个任务"交错执行"，不要求同时 | goroutine |
+| **并行 (parallelism)** | 物理上多个任务"同时运行"，要求多核 | goroutine 自动在多核上并行 |
+| **多线程** | OS 线程（栈 ~1MB） | Go runtime 内部用 `GOMAXPROCS` 个 OS 线程，对用户透明 |
+| **多进程** | 独立进程、独立内存、靠 IPC 通信 | Go 几乎不用 |
+
+**Goroutine 不是 OS 线程**——初始栈 ~2KB，百万级 goroutine 无压力。Go runtime 把几百万 goroutine 多路复用到几个 OS 线程。**没有 Python 的 GIL**，CPU / IO 密集都真并行。
+
+Python → Go 心态调整：
+- 别纠结"多线程 vs 多进程"——Go 直接 `go f()`。
+- 别写 `async/await`——同步调用在 goroutine 里自然就是非阻塞的（stdlib HTTP / 文件 IO 底层已 hook runtime）。
+
+### Goroutine
+
+```go
+go f()              // 异步启动；main 退出时所有 goroutine 被杀
+go func() { ... }() // 匿名函数 + () 立即调用
+```
+
+注意：**goroutine 可能还没跑 main 就退出了**——所以长期运行的服务要在主 goroutine 里阻塞等待（例如 select）。
+
+### Channel 基础
+
+Channel 是 goroutine 之间的**类型安全通信管道**。
+
+```go
+ch := make(chan int)        // 无缓冲：发送方阻塞到接收方到位——"握手"
+ch := make(chan int, 1)     // 缓冲=1：可预存一个；满了再发则阻塞
+ch := make(chan int, 100)   // 缓冲=100
+
+// 操作符 <-（箭头指向数据要去的地方）
+ch <- 42          // 发送：42 进 ch
+v := <-ch         // 接收：从 ch 拿一个赋给 v
+<-ch              // 接收并丢弃——只关心"事件发生了"
+
+close(ch)         // 关闭 channel
+v, ok := <-ch     // ok=false 表示 channel 已关闭且空
+```
+
+### Channel 方向类型（只收 / 只发 / 双向）
+
+```go
+var ch chan int       // 可收可发
+var ch chan<- int     // 只发（发送端看到的类型，箭头=发送方向）
+var ch <-chan int     // 只收（接收端看到的类型，箭头=接收方向）
+```
+
+函数签名里**限定方向**比双向更安全：
+
+```go
+func producer(out chan<- int) { ... }  // 函数里只能 out <- v，不能读
+func consumer(in <-chan int)  { ... }  // 函数里只能 <-in，不能写
+```
+
+### 缓冲 vs 无缓冲
+
+- **无缓冲**：发送和接收必须**同步配对**。适合做"信号同步"——等一个事件发生。
+- **缓冲=N**：发送方在缓冲满之前**不阻塞**。适合"事件队列""解耦生产消费速度"。
+
+```go
+done := make(chan struct{})         // 无缓冲，仅用来传"完成"信号
+go func() { ... ; close(done) }()
+<-done                              // 主 goroutine 阻塞等"完成"
+
+errCh := make(chan error, 1)        // 缓冲=1：生产方塞完就走，不等消费
+```
+
+项目里的 `serverErr := make(chan error, 1)` 和 `stop := make(chan os.Signal, 1)` 都用 1 的原因——**发送方不能被阻塞**（server goroutine 报错要立刻退；signal 回调不能等）。
+
+### `select` —— 多路复用 channel 的 switch
+
+`switch` 比较表达式值；`select` 的每个 case **必须是 channel 操作**（收或发）。**阻塞到某个 case 能进行**——多个 ready 时随机挑一条（防饥饿）。
+
+```go
+select {
+case err := <-serverErr:
+    log.Fatalf("server error: %v", err)
+case sig := <-stop:
+    slog.Info("shutdown", "signal", sig)
+case <-time.After(5 * time.Second):
+    // 超时兜底
+case <-ctx.Done():
+    // 上游取消
+default:
+    // 非阻塞 select：没有 case ready 时直接跑 default
+}
+```
+
+**mental model**：同时守着几个水龙头，哪个先出水就接哪个。
+
+**易错点**：`select {}`（空大括号）会**永远阻塞**——偶尔作"挂起主 goroutine"技巧用，但别写错。
+
+### `signal.Notify` —— 把 OS 信号转成 channel 消息
+
+把"信号回调"这件异步事情，变成"channel 收消息"这件同步语义——统一接入 `select`。
+
+```go
+stop := make(chan os.Signal, 1)
+signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+<-stop                            // 阻塞等 Ctrl+C / SIGTERM
+```
+
+**必须缓冲=1**：信号来得快，channel 没人读就丢——缓冲给回调一个"塞进去就走"的空间。
+
+### 优雅退出模式（graceful shutdown）
+
+`cmd/server/main.go` 用到的完整套路：
+
+```go
+serverErr := make(chan error, 1)
+stop := make(chan os.Signal, 1)
+signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+
+// server 在独立 goroutine 跑
+go func() {
+    if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+        serverErr <- err
+    }
+}()
+
+// 主 goroutine 等两件事之一
+select {
+case err := <-serverErr:      // 路径 A：server 意外挂了
+    log.Fatalf(...)
+case sig := <-stop:           // 路径 B：收到退出信号
+    slog.Info("shutdown", "signal", sig)
+}
+
+// 让正在处理的请求跑完再关 listener
+shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+defer cancel()
+srv.Shutdown(shutdownCtx)
+```
+
+为什么要这么做？**Docker / K8s 杀容器时发 SIGTERM，直接 os.Exit 会斩断正在跑的 PATCH 请求，产生半成品数据**。`Shutdown()` 停止接新连接 + 等现有连接自然结束，数据一致性保住。
+
+### `errgroup` —— 并发多 goroutine + 一起收错
+
+`golang.org/x/sync/errgroup` 是 `sync.WaitGroup` 的增强版：任一 goroutine 返回 error，整组 ctx 立即 cancel，其他正在跑的 HTTP 请求通过 ctx 自动打断。
+
+```go
+g, gctx := errgroup.WithContext(ctx)
+
+g.Go(func() error {
+    a, err := client.FetchAlbum(gctx, id)
+    if err != nil { return err }
+    album = a
+    return nil
+})
+
+g.Go(func() error {
+    c, err := client.FetchCV(gctx, id)
+    if err != nil { return err }
+    cvs = c
+    return nil
+})
+
+if err := g.Wait(); err != nil {
+    return nil, err
+}
+```
+
+对照：`asyncio.gather(fetch_album(), fetch_cv())` ≈ `errgroup.Group.Wait()`。Go 不需要 `async/await` 关键字。
+
+### HTTP server 的隐式并发
+
+`http.Server` **每个请求自动在独立 goroutine 跑**。你写的 handler 只管当前一个请求，stdlib 帮你并发——所以你的 webhook handler **天然支持同时处理多个请求**，不用自己写 goroutine 管理。
+
+**关键**：handler 里共享的东西（`*fanjiao.Client`、`*notion.Client`）必须**并发安全**——都是单例、方法内部只读/持有 `*http.Client`，天然安全。
 
 ---
 
@@ -885,6 +1046,129 @@ srv.ListenAndServe()
   go build -ldflags "-X main.appVersion=$(git describe --tags)" ./cmd/server
   ```
   `-X` 在链接期把指定包的字符串变量改写成新值。
+
+### Middleware 套娃的调用链 —— `w, r` 从哪来（2026-04-22）
+
+这是 Go Web 最绕但最核心的一点：handler 套了好几层 middleware，`w, r` 仿佛凭空出现在每层的参数里。**其实它们由 `net/http` 内部创造，通过 `srv.Handler.ServeHTTP(w, r)` 这一入口送入业务代码**，然后沿嵌套链一路往下传。
+
+#### 完整调用链（从 TCP 连接到业务 handler）
+
+```
+① TCP 客户端发 POST /webhook-data-source
+    │
+    ↓  （net/http 内部）
+② net/http 里 (conn).serve(ctx) 循环：
+    - 读 socket 字节流，解析成 *http.Request        ←── r 在这里诞生
+    - 构造 *http.response 实现 ResponseWriter       ←── w 在这里诞生
+    │
+    ↓
+③ net/http 内部调：srv.Handler.ServeHTTP(w, r)     ←── ✨ 唯一入口 ✨
+    │  （srv.Handler 就是你在 main.go 里写的 server.Handler() 返回的那个）
+    ↓  ——从这行开始，w, r 进入你的业务代码——
+🧑 最外层：LogRequests 返回的 handler
+    - 包装 w → rw (statusRecorder)
+    - 调 next.ServeHTTP(rw, r)，next = mux
+    │
+    ↓
+🧑 mux.ServeHTTP(rw, r) —— 按路径匹配，找到注册的 wrapped handler
+    - 调 wrapped.ServeHTTP(rw, r)
+    │
+    ↓
+🧑 VerifyAPIKey 返回的 handler
+    - 校验 key
+    - 调 next.ServeHTTP(rw, r)，next = 业务 handler
+    │
+    ↓
+🧑 handleWebhookDataSource(rw, r) —— 业务逻辑终于跑
+```
+
+**关键**：整条链上传的是**同一对 w 和 r**（或包装版本）。每层 middleware 都是"在 ServeHTTP(w, r) 接口上套一层壳"——本身也实现了同一接口，所以可以无限嵌套。
+
+#### 那"第一次调 ServeHTTP"的代码在哪
+
+在 Go stdlib 的 `src/net/http/server.go`，简化版：
+
+```go
+// net/http 内部
+func (sh serverHandler) ServeHTTP(rw ResponseWriter, req *Request) {
+    handler := sh.srv.Handler
+    if handler == nil { handler = DefaultServeMux }
+    handler.ServeHTTP(rw, req)   // ✨ 这一行把 w, r 送进你的代码
+}
+```
+
+你在 `cmd/server/main.go` 写的：
+
+```go
+srv := &http.Server{
+    Handler: server.Handler(),  // ← 这一行：告诉 stdlib "以后 w, r 都喂这个"
+}
+```
+
+就是**交接点**——从此 stdlib 每来一个请求都调 `server.Handler().ServeHTTP(w, r)`。
+
+#### 自己验证的方法
+
+在 middleware 和业务 handler 里都打 `r` 的指针：
+
+```go
+slog.Info("layer X", "r_ptr", fmt.Sprintf("%p", r))
+```
+
+跑一次请求，各层日志里 `r_ptr` 会**一模一样**——证明是同一个 `*Request` 指针在传递，不是每层造新对象。
+
+#### 为什么是"同一对 w, r"
+
+因为 `http.Handler` 接口签名是固定的：
+
+```go
+type Handler interface {
+    ServeHTTP(ResponseWriter, *Request)
+}
+```
+
+**所有层都实现这个接口**，所以所有层都能用同一对 `(w, r)` 参数。middleware 的工作就是"在调 next 前后加逻辑"——不会创造新的 w/r（除非故意包装，如 `statusRecorder` 包 `w`）。
+
+这是 **decorator pattern 的经典 Go 实现**：每层同类型、可无限嵌套、stdlib 只认最外层。
+
+#### `chain()` 组合器
+
+手写嵌套：
+
+```go
+// 啰嗦：从里到外反着写
+handler = VerifyAPIKey(key)(RateLimit(100)(CORS()(myHandler)))
+```
+
+用 chain：
+
+```go
+// 顺序 = 请求进入顺序，从左到右
+stack := chain(CORS(), RateLimit(100), VerifyAPIKey(key))
+handler = stack(myHandler)
+```
+
+`chain(A, B, C)` 返回一个新的 `Middleware`，等价于 `A(B(C(final)))`。代码：
+
+```go
+func chain(mws ...Middleware) Middleware {
+    return func(final http.Handler) http.Handler {
+        // 从右往左套——让请求进入顺序和书写顺序一致
+        for i := len(mws) - 1; i >= 0; i-- {
+            final = mws[i](final)
+        }
+        return final
+    }
+}
+```
+
+**只有一个 middleware 时 `chain` 是多余的**（`chain(A)(h)` == `A(h)`）——预留给将来加多层用。
+
+#### 参数名约定
+
+- `w` = "writer"，`http.ResponseWriter` 接口（**不带 `*`**，接口本就是引用语义）。
+- `r` = "request"，`*http.Request` struct 指针（**带 `*`**，避免拷贝）。
+- `next` = 中间件里对"下一层 handler"的惯用名。传给下一层时写 `next.ServeHTTP(w, r)`。
 
 ---
 

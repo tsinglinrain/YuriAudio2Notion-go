@@ -43,8 +43,8 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 
 	// 不鉴权的公开路由
-	mux.HandleFunc("GET /",        s.handleIndex)
-	mux.HandleFunc("GET /health",  s.handleHealth)
+	mux.HandleFunc("GET /", s.handleIndex)
+	mux.HandleFunc("GET /health", s.handleHealth)
 
 	// 鉴权 webhook——用 chain 把多个中间件叠起来
 	authOnly := chain(VerifyAPIKey(s.cfg.APIKey))
@@ -52,7 +52,8 @@ func (s *Server) Handler() http.Handler {
 		authOnly(http.HandlerFunc(s.handleWebhookDataSource)))
 	mux.Handle("POST /webhook-data-source-update",
 		authOnly(http.HandlerFunc(s.handleWebhookDataSourceUpdate)))
-
+	mux.Handle("POST /webhook-data-source-debug",
+		authOnly(http.HandlerFunc(s.handleWebhookDataSourceDebug)))
 	// 最外层包一条访问日志中间件——所有路径都记
 	return LogRequests()(mux)
 }
@@ -229,6 +230,34 @@ func (s *Server) handleWebhookDataSourceUpdate(w http.ResponseWriter, r *http.Re
 		"album":   pkg.Album.Name,
 		"updated": selectedNames,
 	})
+}
+
+// handleWebhookDataSourceDebug 对应 Python 版 /webhook-data-source-debug。
+// 调试端点：把 Notion 发来的 payload **原样打进服务日志 + echo 回去**——
+// 不做任何业务处理，专门用来摸清 Notion webhook 的真实字段形状
+// （比如调查某个新属性 Notion 发过来长什么样）。
+func (s *Server) handleWebhookDataSourceDebug(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	// 不 decode 到 DataSourceWebhook——debug 的意义就是看"所有字段"，
+	// 用 any 接住整坨 JSON 保留原样。
+	var payload any
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		slog.ErrorContext(ctx, "decode webhook body", "err", err)
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"status": "error", "message": "invalid JSON body",
+		})
+		return
+	}
+	// 核心：把完整 payload 打进日志——按按钮的人看不到响应，但能通过日志看
+	slog.InfoContext(ctx, "debug payload received", "payload", payload)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":            "success",
+		"message":           "debug payload received",
+		"dataSourceWebhook": payload,
+	})
+
 }
 
 // findMissing 返回 names 中不在 got 里的 key——只用于日志提示。
