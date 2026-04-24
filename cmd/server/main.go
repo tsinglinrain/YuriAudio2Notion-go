@@ -1,23 +1,24 @@
+// Package main 是 webhook 服务的入口。
+// 组装依赖 → 起 http server → 监听 Ctrl+C 优雅退出。
 package main
 
 import (
-	"encoding/json"
+	"context"
+	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
+	"github.com/tsinglinrain/yuriaudio2notion-go/internal/api"
 	"github.com/tsinglinrain/yuriaudio2notion-go/internal/config"
+	"github.com/tsinglinrain/yuriaudio2notion-go/internal/fanjiao"
+	"github.com/tsinglinrain/yuriaudio2notion-go/internal/notion"
 )
-
-const appVersion = "0.1.0"
-
-type healthResponse struct {
-	Status        string `json:"status"`
-	Version       string `json:"version"`
-	Environment   string `json:"environment"`
-	UptimeSeconds int64  `json:"uptime_seconds"`
-}
 
 func main() {
 	cfg, err := config.Load()
@@ -25,37 +26,57 @@ func main() {
 		log.Fatalf("load config: %v", err)
 	}
 
-	startTime := time.Now()
-	mux := http.NewServeMux()
+	// 结构化日志。开发模式输出 text，生产输出 JSON——运维更好处理。
+	var handler slog.Handler
+	if cfg.IsDev() {
+		handler = slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug})
+	} else {
+		handler = slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})
+	}
+	slog.SetDefault(slog.New(handler))
 
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintln(w, "YuriAudio2Notion-go is running")
-	})
-
-	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		resp := healthResponse{
-			Status:        "healthy",
-			Version:       appVersion,
-			Environment:   cfg.Env,
-			UptimeSeconds: int64(time.Since(startTime).Seconds()),
-		}
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		if err := json.NewEncoder(w).Encode(resp); err != nil {
-			log.Printf("encode health response: %v", err)
-		}
-	})
+	// 组装依赖链：config → clients → service → api server
+	fjClient := fanjiao.New(cfg)
+	fjService := fanjiao.NewService(fjClient)
+	notionClient := notion.New(cfg)
+	server := api.NewServer(cfg, fjService, notionClient)
 
 	addr := fmt.Sprintf("%s:%d", cfg.Host, cfg.Port)
 	srv := &http.Server{
 		Addr:         addr,
-		Handler:      mux,
-		ReadTimeout:  10 * time.Second,
-		WriteTimeout: 10 * time.Second,
+		Handler:      server.Handler(),
+		ReadTimeout:  15 * time.Second, // 包括读 body（Notion payload 可能不小）
+		WriteTimeout: 60 * time.Second, // handler 要调 Fanjiao + Notion，给足时间
 		IdleTimeout:  60 * time.Second,
 	}
 
-	log.Printf("listening on %s (env=%s)", addr, cfg.Env)
-	if err := srv.ListenAndServe(); err != nil {
-		log.Fatal(err)
+	// ── 优雅退出 ─────────────────────────────────────────────────────
+	// 在 goroutine 里起服务，主 goroutine 等信号；收到 Ctrl+C / SIGTERM 时
+	// 调 srv.Shutdown(ctx) 让正在处理的请求跑完再关 listener。
+	serverErr := make(chan error, 1)
+	go func() {
+		slog.Info("listening", "addr", addr, "env", cfg.Env)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serverErr <- err
+		}
+	}()
+
+	// signal.Notify 把 OS 信号转成 channel message
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+
+	select {
+	case err := <-serverErr:
+		log.Fatalf("server error: %v", err)
+	case sig := <-stop:
+		slog.Info("shutdown signal received", "signal", sig.String())
 	}
+
+	// 10 秒超时：正在处理的请求还能跑完，超过就强制退
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		log.Fatalf("graceful shutdown failed: %v", err)
+	}
+	slog.Info("server stopped")
 }

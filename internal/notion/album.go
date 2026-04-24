@@ -53,6 +53,20 @@ func BuildAlbumProperties(pkg *fanjiao.AlbumPackage) Properties {
 	return props
 }
 
+// Subset 返回 all 里 key 在 names 中的那些条目组成的新 Properties。
+// 不在 all 里的 name 静默跳过（可能是调用方传了未识别的字段名，或 builder 里没覆盖到的字段）。
+//
+// 用于部分更新场景：先 BuildAlbumProperties 出完整 props，再用 Subset 按用户勾选挑出一部分。
+func Subset(all Properties, names []string) Properties {
+	out := make(Properties, len(names))
+	for _, n := range names {
+		if v, ok := all[n]; ok {
+			out[n] = v
+		}
+	}
+	return out
+}
+
 // splitCVs 按 IsMain 把 CV 列表拆成主役/协役两组；
 // 返回的四个 slice 按索引对齐：mainCVs[i] 饰演 mainRoles[i]。
 func splitCVs(cvs []fanjiao.CV) (mainCVs, mainRoles, suppCVs, suppRoles []string) {

@@ -470,6 +470,299 @@ var f Fetcher = &Client{...}
 
 例：parser 类的所有 `_extract_xxx(self)` 在 Python 里必须挂方法（因为要读 `self.additional_info`）。Go 里直接 `extractXxx(additional string) int`——纯函数，更简单。最终的结果容器 `Description struct` 不需要是"有方法的类"，只是数据聚合。
 
+### 构造函数模式：`New` / `NewXxx`
+
+Go **没有 `__init__` / `constructor` 关键字**。约定写一个返回 `*Xxx` 的普通函数：
+
+```go
+// Python: __init__      Go: 普通函数
+func NewService(client *Client) *Service {
+    return &Service{client: client}
+}
+
+svc := NewService(client)
+```
+
+命名惯例：
+
+| 包里有几个主类型 | 函数名 |
+|---|---|
+| 只有一个（典型 `Client` 类） | `New` —— `fanjiao.New(cfg)` |
+| 多个 | `NewXxx` —— `fanjiao.NewService(client)` |
+
+**为什么要这么一个函数，不直接字面量构造 `&Service{client: c}`？**
+
+1. **字段私有就被迫用构造函数**：`Service.client` 是小写 = 包外不可见，包外只能通过 `NewService` 创建。这是 Go 做**封装**的主要手法——不依赖 `private` 关键字，靠"首字母大小写 + 包边界"。
+2. **校验 / 默认值 / 初始化副作用**都集中在一处：
+   ```go
+   func NewService(client *Client) *Service {
+       if client == nil { panic("nil client") }  // 校验
+       return &Service{
+           client: client,
+           cache:  make(map[string]*Album),        // 零值 map 不能写，必须 make
+       }
+   }
+   ```
+3. **把依赖写在签名上**：`NewService(client *Client) *Service` 一眼就知道"Service 需要 Client"——这就是**依赖注入 (DI)**。测试时可以塞 fake，生产时塞真货。避免 Service 自己 new Client 这种"藏依赖"写法。
+
+### "Zero value is useful"——不需要构造函数的反例
+
+Go 标准库特别强调"**零值可用**"：某些类型 `var x T` 得到的零值状态就能直接用，不需要构造函数。
+
+```go
+var buf bytes.Buffer    // 零值即可用，直接 WriteString
+buf.WriteString("hi")
+
+var m sync.Mutex        // 零值即可用，直接 Lock
+m.Lock()
+
+var wg sync.WaitGroup   // 零值即可用
+wg.Add(1)
+```
+
+写自己的类型时值得问一下："零值能用吗？"能用就**省掉** `NewXxx`，调用方 `var x Xxx` 就开干——更少的 API，更少的出错路径。
+
+但**带指针字段 / map / chan 的类型零值通常不可用**（`client==nil` 调方法会 panic、`nil map` 不能写、`nil chan` 会死锁）——这些必须有构造函数。`Service`、`Client` 都属于这类。
+
+### 常量、typed string 与枚举模拟
+
+Go **没有 `enum` 关键字**。模拟 Python `StrEnum` 的惯用做法：**定一个 string 的命名类型 + `const` 块一次定义多个常量**。在 `internal/notionfields/` 里写的就是这个套路：
+
+```go
+type AlbumField string                              // ① 命名类型——底层 string，类型系统里是独立类型
+
+const (                                             // ② const 分组语法——一次声明多个
+    AlbumName         AlbumField = "Name"
+    AlbumPlay         AlbumField = "播放"
+    AlbumTags         AlbumField = "Tags"
+    AlbumMainCV       AlbumField = "cv主役"
+    // ...
+)
+```
+
+**为什么要用 typed string 而不是直接 string？**
+
+类型安全。写成 `type AlbumField string` 后，函数签名 `func setField(f AlbumField, val any)` 只接受 `AlbumField`：
+
+```go
+setField(AlbumName, "foo")    // ✓
+setField("Name", "foo")        // ✗ 编译错误：string 不是 AlbumField
+```
+
+拒绝魔法字符串——重构改字段名时编译器会逐点提醒。
+
+**`const` vs `var`**：
+- `const` —— **编译期常量**，只能赋**字面量**或字面量表达式（`"Name"`、`1+2`、另一个 const）。不可变，零开销。
+- `var` —— 运行时变量，可以是任何表达式（`regexp.MustCompile(...)`、函数调用）。
+- 字段名都是字符串字面量 → **用 `const`**。
+
+### Go 命名惯例（和 Python 差别最大的几条）
+
+1. **PascalCase 导出 / camelCase 私有**。没有 `_` 前缀约定，没有 `public` / `private` 关键字——**首字母大小写就是访问控制**。`AlbumName` 可导出，`albumName` 包内可见。
+2. **缩略词 (initialism) 全大写**。这是 [Go Code Review Comments](https://go.dev/wiki/CodeReviewComments#initialisms) 的铁律：
+
+   | ✓ | ✗ |
+   |---|---|
+   | `URL` | `Url` |
+   | `ID` | `Id` |
+   | `API` | `Api` |
+   | `HTTP` | `Http` |
+   | `JSON` | `Json` |
+   | `CV` | `Cv` |
+
+   例：`AudioURL`、`FanjiaoAlbumID`、`parseJSON`。`gofmt` 不报，但 `staticcheck` / `go vet -all` 会提示。
+
+3. **没有类作命名空间，所以同组常量靠前缀区分**。Python 里 `AlbumField.NAME` 和 `AudioField.NAME` 可共存，因为类名就是命名空间。Go 的命名空间粒度是**包**，同包内不能两个都叫 `Name` → 必须 `AlbumName` / `AudioName`。
+
+   **保持前缀一致**：如果决定了用 `Album` 前缀，就所有 AlbumField 常量都要带，不要一半带一半不带。
+
+### 同包分文件
+
+Go 的命名空间是**包**而不是文件。一个包里可以有任意多 `.go` 文件，**它们共享同一个命名空间**。所以当常量（或类型）变多时，按主题拆文件：
+
+```
+internal/notionfields/
+├── album.go     // AlbumField + 所有 Album 字段 const
+└── audio.go     // AudioField + 所有 Audio 字段 const
+```
+
+调用方还是 `import "github.com/.../internal/notionfields"`，用 `notionfields.AlbumName` / `notionfields.AudioName`——**文件拆分对调用方完全透明**。这是 Go 组织代码的基础手法。
+
+### 复合字面量：什么时候能省内层类型？
+
+嵌套 map / slice / struct 字面量，Go 允许省略**内层**的类型——**前提**是外层的 element 类型是具体复合类型（map、slice、struct、array）。
+
+```go
+// ✓ 能省：外层元素类型 = map[string]any（具体复合类型）
+var xs = []map[string]any{
+    {"a": 1},        // 编译器知道这里是 map[string]any
+    {"b": 2},
+}
+
+// ✗ 不能省：外层元素类型 = any（非具体复合类型）
+var m = map[string]any{
+    "title": {"a": 1},    // ERROR: cannot use {...} as any value
+}
+```
+
+**`any`（= `interface{}`）不是复合类型**，编译器无从推断 `{...}` 应该是 map、slice 还是 struct。必须写全：
+
+```go
+var m = map[string]any{
+    "title": map[string]any{"a": 1},   // ✓
+}
+```
+
+### `gin.H` 套路：用别名缩短嵌套字面量
+
+上面这条规则的副作用是：构造多层 `map[string]any` 的 JSON-like 字面量时非常啰嗦。Go 社区（Gin 框架、各种 Web 库）流行的解法：**定义一个 1 字母别名**，让嵌套读起来接近 JSON。
+
+```go
+type H = map[string]any     // 注意：= 是关键，这是 alias
+
+func Title(text string) H {
+    return H{
+        "title": []H{
+            {"text": H{"content": text}},   // 最内层的 H 不能省（外层值类型是 any）
+        },
+    }
+}
+```
+
+比写成 `map[string]any` 短得多，但**保留了外层 H 这一层必需的类型标注**。
+
+### `type H = T` (alias) vs `type H T` (new type)——**一个等号差距巨大**
+
+这两个语法极像，语义天差地别。写错会让封装类型接口失效。
+
+```go
+type H = map[string]any    // ① alias：H 和 map[string]any 是同一个类型，可互换
+type H  map[string]any     // ② new type：H 是新类型，底层是 map[string]any
+```
+
+| | alias（带 `=`） | new type（不带 `=`） |
+|---|---|---|
+| 本质 | **同一个类型的第二个名字** | 全新类型，与底层是独立类型 |
+| 互换 | `var h H; var m map[string]any = h`  ✓ | 必须显式 `map[string]any(h)` 转换 |
+| 能加方法 | ✗ 不能（它就是 `map[string]any`，不能给内置类型加方法） | ✓ 可以 |
+| 典型用途 | **只是换个短名字**、给长类型起别名 | 造一个行为独立的新类型（如 `type Properties map[string]any`） |
+
+**经验法则**：
+- 想给类型**加方法**、想**语义上区分开**（"这不是普通 map，是 Properties！"） → **new type**（不带 `=`）
+- 想**缩短嵌套字面量**、想让两个名字指同一个东西 → **alias**（带 `=`）
+
+项目里的实际用法：
+
+```go
+type Properties map[string]any   // new type——对外的主 API 类型，有"页面属性"语义
+type H = map[string]any          // alias——包内构造嵌套 JSON body 的速记
+```
+
+同一个底层结构，两种不同角色。
+
+**加分细节**：alias 在标准库也有——`type byte = uint8`、`type rune = int32` 都是 alias。这保证 `byte` 和 `uint8` 在任何场合完全等价。反之 `type error interface{...}` 是完整定义、不是别名。
+
+### 函数类型（first-class function）与给它起名
+
+Go 里 **`func(X) Y` 本身就是一个类型字面量**——和 `int`、`string`、`[]byte`、`map[string]any` 同级。可以直接用，也可以 `type` 起名。
+
+```go
+// 直接使用（不起名）
+var fn func(int) bool = isEven
+if fn(42) { ... }
+
+// 起名
+type Predicate func(int) bool
+type Middleware func(http.Handler) http.Handler
+type Reducer func(int, int) int
+```
+
+#### 如何读这些签名
+
+```
+type Middleware func(http.Handler) http.Handler
+     ─────────  ─────────────────  ─────────────
+     ①类型名     ②参数类型（1 个）    ③返回值类型（1 个）
+```
+
+三部分拆开看：
+
+1. `type Middleware` —— 新类型名
+2. 括号里是**参数列表**。多参数用逗号分隔：`func(a, b int) bool`。
+3. 括号外是**返回值类型**。多返回值用括号括起来：`func(string) (int, error)`。
+
+`func(http.Handler) http.Handler` 里**没有逗号**——所以它是"1 个参数 + 1 个返回值"，不是"两个参数"。
+
+#### 重要：命名函数类型不等于"特殊的返回值类型"
+
+```go
+type Middleware func(http.Handler) http.Handler
+```
+
+容易读成"Middleware 是特殊的 http.Handler"——**错**。`Middleware` 和 `http.Handler` 是**两个完全独立的类型**：
+
+| 类型 | 角色 |
+|---|---|
+| `http.Handler` | **执行者**：处理 HTTP 请求 |
+| `Middleware` | **改造器**：吃一个执行者，包一层外壳后吐出新的执行者 |
+
+`Middleware` 只是"一种装着特定 shape 函数的盒子"——类比 `type Celsius float64`，`Celsius` 是盒子，不是"特殊的 float64"。
+
+#### 为什么要命名
+
+1. **语义化**：`Middleware` > `func(http.Handler) http.Handler`。
+2. **少打字、防打错**：签名出现 N 次时少打 N-1 次。
+3. **能挂方法**——只有**命名类型**才能挂方法，函数类型字面量不行：
+   ```go
+   // 标准库的经典招数：
+   type HandlerFunc func(ResponseWriter, *Request)
+
+   // 挂 ServeHTTP 方法，让普通函数自动满足 Handler 接口
+   func (f HandlerFunc) ServeHTTP(w ResponseWriter, r *Request) {
+       f(w, r)
+   }
+   ```
+   这就是你为什么写 `http.HandlerFunc(func(w, r){ ... })` ——把匿名函数**转换**成命名的函数类型，获得 `ServeHTTP` 方法，自动实现 `Handler` 接口。
+
+#### Python / C++ 对照
+
+**概念都存在，Go 语法更轻**：
+
+| 语言 | 给函数签名起名 |
+|---|---|
+| Python | `Middleware: TypeAlias = Callable[[Handler], Handler]`（要 import `typing`） |
+| C++ | `using Middleware = std::function<Handler(Handler)>;`（要 include `<functional>`，运行时有开销） |
+| C（老式） | `typedef Handler (*Middleware)(Handler);`（函数指针） |
+| Go | `type Middleware func(Handler) Handler`（原生、零开销） |
+
+**和 Python 装饰器对照**：你用过的 `@decorator` 本质是同一件事：
+
+```python
+def my_decorator(fn):           # 吃一个函数
+    def wrapper(*args):         # 返回一个函数
+        ...
+    return wrapper
+# my_decorator 的类型就是 Callable[[Callable], Callable]
+# —— 和 Go 的 Middleware 形状相同
+```
+
+Go 没 `@` 语法糖，但这个能力等价——手动一层层套就是。
+
+#### 对应本项目
+
+```go
+// internal/api/middleware.go
+type Middleware func(http.Handler) http.Handler
+
+func VerifyAPIKey(expectedKey string) Middleware { ... }
+func LogRequests() Middleware { ... }
+
+// 用法：把多个 middleware 组合起来
+mux.Handle("POST /x", chain(LogRequests(), VerifyAPIKey(key))(myHandler))
+```
+
+`chain(...)` 本身也是个接受 Middleware、返回 Middleware 的函数——**Middleware 既是参数类型也是返回值类型**。这在函数式编程里叫 "higher-order function"（高阶函数）。
+
 ---
 
 ## 错误处理 (errors & panics)
@@ -861,5 +1154,42 @@ FAIL                                            # 整个 go test 命令的退出
 > - **报错**：原始报错文本
 > - **原因**：为什么会这样
 > - **解决**：怎么修的 / 学到的规则
+
+---
+
+### Notion API 被 GFW TCP RST（2026-04-22）
+
+- **日期**：2026-04-22
+- **场景**：第一次跑 `cmd/notion_probe`，国内直连 `api.notion.com`
+- **报错**：
+  ```
+  update page: send request: Patch "https://api.notion.com/v1/pages/...":
+    read tcp 192.168.0.81:10388->208.103.161.1:443:
+    wsarecv: An existing connection was forcibly closed by the remote host.
+  ```
+- **原因**：
+  - `208.103.161.1` 是 Notion 前置 Cloudflare IP（真的）。
+  - `wsarecv: forcibly closed by remote host` = Windows socket 收到 **TCP RST**。TCP RST 发生在 HTTP 请求还没进应用层之前——**连 Notion 服务器都没跟你讲话**。
+  - 所以这既**不是代码 bug**，也**不是 token / page_id 错**——是 **GFW 对 `api.notion.com` 的阻断**。
+  - Fanjiao API 能直连是因为 `rela.me` / `fanjiao.cn` 是**国内域名**，不受影响。这类陷阱专门针对 Notion、GitHub API 某些路径、OpenAI、Anthropic 等**境外服务**。
+
+- **解决**：让 Go 走本地代理（Clash / V2rayN 等）
+
+  Go 的 `http.DefaultTransport` 自带 `http.ProxyFromEnvironment`——**会自动读取 `HTTPS_PROXY` / `HTTP_PROXY` 环境变量**。`http.Client{Timeout: ...}` 没指定 Transport 时就用 DefaultTransport，所以 set 环境变量即可：
+
+  ```powershell
+  # PowerShell 临时（只影响当前会话）
+  $env:HTTPS_PROXY="http://127.0.0.1:7890"   # Clash 默认 HTTP 代理端口
+  $env:HTTP_PROXY="http://127.0.0.1:7890"
+  go run .\cmd\notion_probe\main.go <page_id>
+  ```
+
+  长期可加到系统环境变量或 PowerShell profile。
+
+- **学到的规则**：
+  1. **不要把代理地址硬编码进代码** —— 生产部署会带着 `127.0.0.1:7890` 这种本地地址上线，必炸。走环境变量才对。
+  2. **`http.Client` 默认就读 `HTTPS_PROXY`**，所以代码层 0 改动，只需要 shell 层加环境变量——这是 Go 的好设计（符合 "12-factor app"）。
+  3. **`net.OpError` / `wsarecv: forcibly closed`** 是 Go 遇到 TCP RST 的典型错误形状——国内做跨境 API 时记住它，不要误判为代码 bug。
+  4. Python 版能直连是因为它之前可能已经在系统级代理里走了。Go 不会自动继承你 IDE 或 Python 的代理配置——**shell 环境是独立的**。
 
 ---

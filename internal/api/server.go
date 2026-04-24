@@ -1,0 +1,252 @@
+package api
+
+import (
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/tsinglinrain/yuriaudio2notion-go/internal/config"
+	"github.com/tsinglinrain/yuriaudio2notion-go/internal/fanjiao"
+	"github.com/tsinglinrain/yuriaudio2notion-go/internal/notion"
+)
+
+// appVersion 是编译进二进制的版本号。要换成 git tag 注入，用：
+//
+//	go build -ldflags "-X 'github.com/.../internal/api.appVersion=$(git describe --tags)'"
+const appVersion = "0.1.0"
+
+// Server 聚合 HTTP 层需要的依赖。依赖注入：由 main.go 传进来，
+// 不在这里自己 new——方便测试时替换为 fake。
+type Server struct {
+	cfg       *config.Config
+	fjService *fanjiao.Service
+	notion    *notion.Client
+
+	startTime time.Time // /health 计算 uptime 用
+}
+
+// NewServer 构造 Server。
+func NewServer(cfg *config.Config, fjService *fanjiao.Service, notionClient *notion.Client) *Server {
+	return &Server{
+		cfg:       cfg,
+		fjService: fjService,
+		notion:    notionClient,
+		startTime: time.Now(),
+	}
+}
+
+// Handler 返回组装好的 http.Handler（带路由和中间件）。
+// 返回 http.Handler 而不是具体 *http.ServeMux，调用方只关心接口。
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+
+	// 不鉴权的公开路由
+	mux.HandleFunc("GET /",        s.handleIndex)
+	mux.HandleFunc("GET /health",  s.handleHealth)
+
+	// 鉴权 webhook——用 chain 把多个中间件叠起来
+	authOnly := chain(VerifyAPIKey(s.cfg.APIKey))
+	mux.Handle("POST /webhook-data-source",
+		authOnly(http.HandlerFunc(s.handleWebhookDataSource)))
+	mux.Handle("POST /webhook-data-source-update",
+		authOnly(http.HandlerFunc(s.handleWebhookDataSourceUpdate)))
+
+	// 最外层包一条访问日志中间件——所有路径都记
+	return LogRequests()(mux)
+}
+
+// ── Handlers ────────────────────────────────────────────────────────────────
+
+func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{
+		"status":  "ok",
+		"message": "YuriAudio2Notion-go webhook server is running",
+	})
+}
+
+type healthResponse struct {
+	Status        string `json:"status"`
+	Version       string `json:"version"`
+	Environment   string `json:"environment"`
+	UptimeSeconds int64  `json:"uptime_seconds"`
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, healthResponse{
+		Status:        "healthy",
+		Version:       appVersion,
+		Environment:   s.cfg.Env,
+		UptimeSeconds: int64(time.Since(s.startTime).Seconds()),
+	})
+}
+
+// handleWebhookDataSource 对应 Python 版 /webhook-data-source。
+// 流程：
+//  1. 解析 Notion payload 拿到 pageID + fanjiao album_id
+//  2. 调用 fanjiao service 并发拉 Album + CV + 跑 description 解析
+//  3. 映射成 Notion properties，PATCH 回 Notion 页面
+func (s *Server) handleWebhookDataSource(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	var payload DataSourceWebhook
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		slog.ErrorContext(ctx, "decode webhook body", "err", err)
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"status": "error", "message": "invalid JSON body",
+		})
+		return
+	}
+
+	// 校验必需字段
+	if payload.Data.Properties.FanjiaoAlbumID.Number == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"status": "error", "message": "missing FanjiaoAlbumID in properties",
+		})
+		return
+	}
+	albumID := strconv.Itoa(*payload.Data.Properties.FanjiaoAlbumID.Number)
+	pageID := payload.Data.ID
+	if pageID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"status": "error", "message": "missing page id in payload",
+		})
+		return
+	}
+
+	slog.InfoContext(ctx, "webhook-data-source accepted",
+		"page_id", pageID, "album_id", albumID)
+
+	// 1. 拉 fanjiao
+	pkg, err := s.fjService.FetchAlbumPackage(ctx, albumID)
+	if err != nil {
+		slog.ErrorContext(ctx, "fetch fanjiao", "err", err)
+		writeJSON(w, http.StatusBadGateway, map[string]string{
+			"status": "error", "message": "failed to fetch fanjiao data",
+		})
+		return
+	}
+
+	// 2. 映射 + 3. 写 Notion
+	props := notion.BuildAlbumProperties(pkg)
+	if err := s.notion.UpdatePage(ctx, pageID, props); err != nil {
+		slog.ErrorContext(ctx, "update notion", "err", err)
+		writeJSON(w, http.StatusBadGateway, map[string]string{
+			"status": "error", "message": "failed to update notion page",
+		})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":  "success",
+		"message": "album synced",
+		"album":   pkg.Album.Name,
+	})
+}
+
+// handleWebhookDataSourceUpdate 对应 Python 版 /webhook-data-source-update。
+// 与 /webhook-data-source 的唯一区别：只更新 payload 里 Update_selection 勾选的那些字段。
+// 适用场景：专辑数据已经存在，只想刷新某几个字段（例如只刷新"播放"和"Tags"）。
+func (s *Server) handleWebhookDataSourceUpdate(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	var payload DataSourceWebhook
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		slog.ErrorContext(ctx, "decode webhook body", "err", err)
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"status": "error", "message": "invalid JSON body",
+		})
+		return
+	}
+
+	if payload.Data.Properties.FanjiaoAlbumID.Number == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"status": "error", "message": "missing FanjiaoAlbumID in properties",
+		})
+		return
+	}
+	albumID := strconv.Itoa(*payload.Data.Properties.FanjiaoAlbumID.Number)
+	pageID := payload.Data.ID
+	if pageID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"status": "error", "message": "missing page id in payload",
+		})
+		return
+	}
+
+	// 勾选为空 → 直接返回，不去拉 Fanjiao 也不写 Notion，省一次 API 调用
+	selectedNames := payload.Data.Properties.UpdateSelection.Names()
+	if len(selectedNames) == 0 {
+		slog.InfoContext(ctx, "no update fields selected", "page_id", pageID, "album_id", albumID)
+		writeJSON(w, http.StatusOK, map[string]string{
+			"status": "info", "message": "no update fields selected",
+		})
+		return
+	}
+
+	slog.InfoContext(ctx, "webhook-data-source-update accepted",
+		"page_id", pageID, "album_id", albumID, "fields", selectedNames)
+
+	// 拉 Fanjiao 数据（即使只更新一部分字段，还是要拉完整的，因为某些字段依赖其他字段的派生）
+	pkg, err := s.fjService.FetchAlbumPackage(ctx, albumID)
+	if err != nil {
+		slog.ErrorContext(ctx, "fetch fanjiao", "err", err)
+		writeJSON(w, http.StatusBadGateway, map[string]string{
+			"status": "error", "message": "failed to fetch fanjiao data",
+		})
+		return
+	}
+
+	// 先 build 全量，再 Subset 挑出勾选的那些——和 Python 版的 build_partial_properties 行为等价。
+	all := notion.BuildAlbumProperties(pkg)
+	partial := notion.Subset(all, selectedNames)
+
+	// 勾选了但我们 builder 没覆盖的字段 → partial 会比 selectedNames 短
+	if len(partial) < len(selectedNames) {
+		skipped := findMissing(selectedNames, partial)
+		slog.WarnContext(ctx, "some selected fields not in builder output", "skipped", skipped)
+	}
+
+	if len(partial) == 0 {
+		writeJSON(w, http.StatusOK, map[string]string{
+			"status": "warning", "message": "no matching fields in builder output",
+		})
+		return
+	}
+
+	if err := s.notion.UpdatePage(ctx, pageID, partial); err != nil {
+		slog.ErrorContext(ctx, "update notion", "err", err)
+		writeJSON(w, http.StatusBadGateway, map[string]string{
+			"status": "error", "message": "failed to update notion page",
+		})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":  "success",
+		"message": "album partially synced",
+		"album":   pkg.Album.Name,
+		"updated": selectedNames,
+	})
+}
+
+// findMissing 返回 names 中不在 got 里的 key——只用于日志提示。
+func findMissing(names []string, got notion.Properties) []string {
+	var missing []string
+	for _, n := range names {
+		if _, ok := got[n]; !ok {
+			missing = append(missing, n)
+		}
+	}
+	return missing
+}
+
+// ── Helpers ────────────────────────────────────────────────────────────────
+
+// writeJSON 是所有 JSON 响应的单一出口——设 Content-Type、写状态码、流式编码。
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}

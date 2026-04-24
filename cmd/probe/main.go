@@ -6,69 +6,41 @@ package main
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
 	"log"
 	"os"
-	"strconv"
 	"time"
 
 	"github.com/tsinglinrain/yuriaudio2notion-go/internal/config"
-	"github.com/tsinglinrain/yuriaudio2notion-go/internal/fanjiao"
+	"github.com/tsinglinrain/yuriaudio2notion-go/internal/notion"
+	"github.com/tsinglinrain/yuriaudio2notion-go/internal/notionfields"
 )
 
 func main() {
-	if len(os.Args) < 3 {
-		log.Fatalf("usage: probe <album_id>")
+	if len(os.Args) < 2 {
+		log.Fatalf("usage: notion_probe <page_id>")
 	}
-	albumID := os.Args[1]
-	audioID := os.Args[2]
-	audioIDInt, _ := strconv.Atoi(audioID)
+	pageID := os.Args[1]
 
 	cfg, err := config.Load()
 	if err != nil {
 		log.Fatalf("load config: %v", err)
 	}
 
-	client := fanjiao.New(cfg)
+	client := notion.New(cfg)
 
-	// 整个命令的硬超时，独立于 httpClient 内部超时。
-	// 按 Ctrl+C 或超时都会通过 ctx 传到 HTTP 请求，请求会被取消。
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	data, err := client.FetchAlbum(ctx, albumID)
-	if err != nil {
-		log.Fatalf("fetch album: %v", err)
+	// 用当前 Unix 时间戳作为 "播放" 值——每次跑都不同，方便肉眼确认。
+	now := float64(time.Now().Unix())
+
+	props := notion.Properties{
+		string(notionfields.AlbumPlay): notion.Number(now),
+		string(notionfields.AlbumTags): notion.MultiSelect([]string{"probe-test", "go-rewrite"}),
 	}
 
-	pretty, err := json.MarshalIndent(data, "", "  ")
-	if err != nil {
-		log.Fatalf("marshal response: %v", err)
+	if err := client.UpdatePage(ctx, pageID, props); err != nil {
+		log.Fatalf("update page: %v", err)
 	}
-	fmt.Println(string(pretty))
-
-	fmt.Println("--------------")
-	// CV fetch
-	cvs, err := client.FetchCV(ctx, albumID)
-	if err != nil {
-		log.Fatalf("fetch cv: %v", err)
-	}
-
-	pretty_cv, err := json.MarshalIndent(cvs, "", "  ")
-	if err != nil {
-		log.Fatalf("marshal response: %v", err)
-	}
-	fmt.Println(string(pretty_cv))
-
-	audios, err := client.FetchAudios(ctx, albumID)
-	audio, ok := fanjiao.FindAudio(audios, audioIDInt) // 需要再接一个 CLI 参数，strconv.Atoi 转 int
-	if !ok {
-		log.Fatalf("audio %d not found", audioIDInt)
-	}
-	pretty_audio, err := json.MarshalIndent(audio, "", "  ")
-	if err != nil {
-		log.Fatalf("marshal response: %v", err)
-	}
-	fmt.Println(string(pretty_audio))
+	log.Printf("ok: set 播放=%.0f and Tags=[probe-test, go-rewrite] for page %s", now, pageID)
 }
