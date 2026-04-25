@@ -98,15 +98,12 @@ func (s *Server) handleWebhookDataSource(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-
-	if payload.Data.Properties.FanjiaoAlbumID.Number == nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{
-			"status": "error", "message": "missing FanjiaoAlbumID in properties",
-		})
+	albumID, ok := extractAlbumID(w, payload)
+	if !ok {
 		return
 	}
-	albumID := strconv.Itoa(*payload.Data.Properties.FanjiaoAlbumID.Number)
 	pageID := payload.Data.ID
+
 	slog.InfoContext(ctx, "webhook-data-source accepted",
 		"page_id", pageID, "album_id", albumID)
 
@@ -141,14 +138,18 @@ func (s *Server) handleWebhookDataSource(w http.ResponseWriter, r *http.Request)
 // 与 /webhook-data-source 的唯一区别：只更新 payload 里 Update_selection 勾选的那些字段。
 // 适用场景：专辑数据已经存在，只想刷新某几个字段（例如只刷新"播放"和"Tags"）。
 func (s *Server) handleWebhookDataSourceUpdate(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
 	payload, ok := decodeWebhookPayload(w, r)
 	if !ok {
 		return
 	}
+	albumID, ok := extractAlbumID(w, payload)
+	if !ok {
+		return
+	}
 	pageID := payload.Data.ID
-	albumID := strconv.Itoa(*payload.Data.Properties.FanjiaoAlbumID.Number)
 
-	ctx := r.Context()
 	// 勾选为空 → 直接返回，不去拉 Fanjiao 也不写 Notion，省一次 API 调用
 	selectedNames := payload.Data.Properties.UpdateSelection.Names()
 	if len(selectedNames) == 0 {
@@ -245,35 +246,11 @@ func (s *Server) handleWebhookSong(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-
-	// 校验必需字段
-	audioURL := payload.Data.Properties.AudioURL.URL
-	if audioURL == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{
-			"status": "error", "message": "missing Audio_URL in properties",
-		})
+	albumID, audioID, ok := extractAudioIDs(w, payload)
+	if !ok {
 		return
 	}
 	pageID := payload.Data.ID
-	slog.InfoContext(ctx, "webhook-song accepted",
-		"page_id", pageID, "album_url", audioURL)
-
-	// 提取 album id and audio id
-	u, err := url.Parse(audioURL)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{
-			"status": "error", "message": "invalid Audio_URL format",
-		})
-	}
-	query := u.Query()
-	albumID := query.Get("album_id")
-	audioID := query.Get("audio_id")
-	if albumID == "" || audioID == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{
-			"status": "error", "message": "Audio_URL missing album_id or audio_id query",
-		})
-		return
-	}
 
 	slog.InfoContext(ctx, "webhook-song accepted",
 		"page_id", pageID, "album_id", albumID, "audio_id", audioID)
@@ -326,7 +303,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 // decodeWebhookPayload 是所有 data-source webhook handler 的公共前置：
-// 解 body + 取 pageID。失败时直接写 400，调用方拿到 ok=false 就 return。
+// 解 body + 校验 pageID 非空。失败时直接写 400，调用方拿到 ok=false 就 return。
 func decodeWebhookPayload(w http.ResponseWriter, r *http.Request) (DataSourceWebhook, bool) {
 	var payload DataSourceWebhook
 	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
@@ -343,4 +320,45 @@ func decodeWebhookPayload(w http.ResponseWriter, r *http.Request) (DataSourceWeb
 		return payload, false
 	}
 	return payload, true
+}
+
+// extractAlbumID 从 payload 取 FanjiaoAlbumID 数字字段并转字符串。
+// 未填时回 400——专辑类 handler 共用。
+func extractAlbumID(w http.ResponseWriter, payload DataSourceWebhook) (string, bool) {
+	if payload.Data.Properties.FanjiaoAlbumID.Number == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"status": "error", "message": "missing FanjiaoAlbumID in properties",
+		})
+		return "", false
+	}
+	return strconv.Itoa(*payload.Data.Properties.FanjiaoAlbumID.Number), true
+}
+
+// extractAudioIDs 从 payload 的 AudioURL 解出 album_id 和 audio_id。
+// 任一缺失或 URL 格式错都回 400——音频类 handler 共用。
+func extractAudioIDs(w http.ResponseWriter, payload DataSourceWebhook) (albumID, audioID string, ok bool) {
+	audioURL := payload.Data.Properties.AudioURL.URL
+	if audioURL == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"status": "error", "message": "missing Audio_URL in properties",
+		})
+		return "", "", false
+	}
+	u, err := url.Parse(audioURL)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"status": "error", "message": "invalid Audio_URL format",
+		})
+		return "", "", false
+	}
+	q := u.Query()
+	albumID = q.Get("album_id")
+	audioID = q.Get("audio_id")
+	if albumID == "" || audioID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"status": "error", "message": "Audio_URL missing album_id or audio_id query",
+		})
+		return "", "", false
+	}
+	return albumID, audioID, true
 }
