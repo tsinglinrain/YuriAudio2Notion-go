@@ -3,15 +3,23 @@ package fanjiao
 
 import (
 	"context"
+	"fmt"
+	"strconv"
 
 	"golang.org/x/sync/errgroup"
 )
 
-// AlbumPackage 是 FanjiaoService 聚合后的一次性数据包。
+// AlbumPackage 是 FanjiaoService 聚合后的专辑数据包。
 type AlbumPackage struct {
 	Album       *Album
 	CVs         []CV
 	Description Description
+}
+
+// AudioPackage 是 FanjiaoService 聚合后的单集音频数据包。
+type AudioPackage struct {
+	Audio       *Audio
+	Description AudioDescription
 }
 
 // Service 把 Client 的原子操作聚合成业务级操作。
@@ -62,5 +70,32 @@ func (s *Service) FetchAlbumPackage(ctx context.Context, albumID string) (*Album
 		Album:       album,
 		CVs:         cvs,
 		Description: ParseDescription(album.Description),
+	}, nil
+}
+
+// FetchAudioPackage 拉指定专辑下某一集音频的数据包，并解析其 description。
+//
+// 注意签名是 (albumID string, audioID int) 而不是 url.URL：
+// URL 解析（从 Notion payload 里提取 album_id / audio_id）是 handler 层的职责，
+// service 层只关心业务标识。这与 FetchAlbumPackage 同款风格。
+//
+// 不能并发：Fanjiao /audio 接口返回**整张专辑所有音频**，得先拉完整列表才能 FindAudio。
+func (s *Service) FetchAudioPackage(ctx context.Context, albumID string, audioID string) (*AudioPackage, error) {
+	audios, err := s.client.FetchAudios(ctx, albumID)
+	if err != nil {
+		return nil, err
+	}
+	audioIDInt, err := strconv.Atoi(audioID)
+	if err != nil {
+		return nil, fmt.Errorf("invalid audioID %q: %w", audioID, err)
+	}
+	audio, ok := FindAudio(audios, audioIDInt)
+	if !ok {
+		// "找不到"是业务正常错——用 error 而不是 panic，让 handler 决定回 404 还是 500
+		return nil, fmt.Errorf("audio %s not found in album %s", audioID, albumID)
+	}
+	return &AudioPackage{
+		Audio:       audio,
+		Description: ParseAudioDescription(audio.Description),
 	}, nil
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"time"
 
@@ -54,6 +55,8 @@ func (s *Server) Handler() http.Handler {
 		authOnly(http.HandlerFunc(s.handleWebhookDataSourceUpdate)))
 	mux.Handle("POST /webhook-data-source-debug",
 		authOnly(http.HandlerFunc(s.handleWebhookDataSourceDebug)))
+	mux.Handle("POST /webhook-song",
+		authOnly(http.HandlerFunc(s.handleWebhookSong)))
 	// 最外层包一条访问日志中间件——所有路径都记
 	return LogRequests()(mux)
 }
@@ -91,16 +94,11 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleWebhookDataSource(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
-	var payload DataSourceWebhook
-	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
-		slog.ErrorContext(ctx, "decode webhook body", "err", err)
-		writeJSON(w, http.StatusBadRequest, map[string]string{
-			"status": "error", "message": "invalid JSON body",
-		})
+	payload, ok := decodeWebhookPayload(w, r)
+	if !ok {
 		return
 	}
 
-	// 校验必需字段
 	if payload.Data.Properties.FanjiaoAlbumID.Number == nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{
 			"status": "error", "message": "missing FanjiaoAlbumID in properties",
@@ -109,13 +107,6 @@ func (s *Server) handleWebhookDataSource(w http.ResponseWriter, r *http.Request)
 	}
 	albumID := strconv.Itoa(*payload.Data.Properties.FanjiaoAlbumID.Number)
 	pageID := payload.Data.ID
-	if pageID == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{
-			"status": "error", "message": "missing page id in payload",
-		})
-		return
-	}
-
 	slog.InfoContext(ctx, "webhook-data-source accepted",
 		"page_id", pageID, "album_id", albumID)
 
@@ -150,32 +141,14 @@ func (s *Server) handleWebhookDataSource(w http.ResponseWriter, r *http.Request)
 // 与 /webhook-data-source 的唯一区别：只更新 payload 里 Update_selection 勾选的那些字段。
 // 适用场景：专辑数据已经存在，只想刷新某几个字段（例如只刷新"播放"和"Tags"）。
 func (s *Server) handleWebhookDataSourceUpdate(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-
-	var payload DataSourceWebhook
-	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
-		slog.ErrorContext(ctx, "decode webhook body", "err", err)
-		writeJSON(w, http.StatusBadRequest, map[string]string{
-			"status": "error", "message": "invalid JSON body",
-		})
+	payload, ok := decodeWebhookPayload(w, r)
+	if !ok {
 		return
 	}
-
-	if payload.Data.Properties.FanjiaoAlbumID.Number == nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{
-			"status": "error", "message": "missing FanjiaoAlbumID in properties",
-		})
-		return
-	}
-	albumID := strconv.Itoa(*payload.Data.Properties.FanjiaoAlbumID.Number)
 	pageID := payload.Data.ID
-	if pageID == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{
-			"status": "error", "message": "missing page id in payload",
-		})
-		return
-	}
+	albumID := strconv.Itoa(*payload.Data.Properties.FanjiaoAlbumID.Number)
 
+	ctx := r.Context()
 	// 勾选为空 → 直接返回，不去拉 Fanjiao 也不写 Notion，省一次 API 调用
 	selectedNames := payload.Data.Properties.UpdateSelection.Names()
 	if len(selectedNames) == 0 {
@@ -260,6 +233,78 @@ func (s *Server) handleWebhookDataSourceDebug(w http.ResponseWriter, r *http.Req
 
 }
 
+// handleWebhookSong 对应 Python 版 /webhook-song。
+// 流程：
+//  1. 解析 Notion payload 拿到 pageID + fanjiao album_id
+//  2. 调用 fanjiao service 并发拉 Audio
+//  3. 映射成 Notion properties，PATCH 回 Notion 页面
+func (s *Server) handleWebhookSong(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	payload, ok := decodeWebhookPayload(w, r)
+	if !ok {
+		return
+	}
+
+	// 校验必需字段
+	audioURL := payload.Data.Properties.AudioURL.URL
+	if audioURL == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"status": "error", "message": "missing Audio_URL in properties",
+		})
+		return
+	}
+	pageID := payload.Data.ID
+	slog.InfoContext(ctx, "webhook-song accepted",
+		"page_id", pageID, "album_url", audioURL)
+
+	// 提取 album id and audio id
+	u, err := url.Parse(audioURL)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"status": "error", "message": "invalid Audio_URL format",
+		})
+	}
+	query := u.Query()
+	albumID := query.Get("album_id")
+	audioID := query.Get("audio_id")
+	if albumID == "" || audioID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"status": "error", "message": "Audio_URL missing album_id or audio_id query",
+		})
+		return
+	}
+
+	slog.InfoContext(ctx, "webhook-song accepted",
+		"page_id", pageID, "album_id", albumID, "audio_id", audioID)
+
+	// 1. 拉饭角
+	pkg, err := s.fjService.FetchAudioPackage(ctx, albumID, audioID)
+	if err != nil {
+		slog.ErrorContext(ctx, "fetch fanjiao audio", "err", err)
+		writeJSON(w, http.StatusBadGateway, map[string]string{
+			"status": "error", "message": "failed to fetch fanjiao audio data",
+		})
+		return
+	}
+
+	// 2. 映射 + 3. 写 Notion
+	props := notion.BuildAudioProperties(pkg)
+	if err := s.notion.UpdatePage(ctx, pageID, props); err != nil {
+		slog.ErrorContext(ctx, "update notion", "err", err)
+		writeJSON(w, http.StatusBadGateway, map[string]string{
+			"status": "error", "message": "failed to update notion page",
+		})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":  "success",
+		"message": "audio synced",
+		"audio":   pkg.Audio.Name,
+	})
+}
+
 // findMissing 返回 names 中不在 got 里的 key——只用于日志提示。
 func findMissing(names []string, got notion.Properties) []string {
 	var missing []string
@@ -278,4 +323,24 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+// decodeWebhookPayload 是所有 data-source webhook handler 的公共前置：
+// 解 body + 取 pageID。失败时直接写 400，调用方拿到 ok=false 就 return。
+func decodeWebhookPayload(w http.ResponseWriter, r *http.Request) (DataSourceWebhook, bool) {
+	var payload DataSourceWebhook
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		slog.ErrorContext(r.Context(), "decode webhook body", "err", err)
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"status": "error", "message": "invalid JSON body",
+		})
+		return payload, false
+	}
+	if payload.Data.ID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"status": "error", "message": "missing page id in payload",
+		})
+		return payload, false
+	}
+	return payload, true
 }

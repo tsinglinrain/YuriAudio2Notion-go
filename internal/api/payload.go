@@ -23,6 +23,7 @@ type DataSourcePayload struct {
 // 但这个 handler 用不到，索性不声明。
 type DataSourceProperties struct {
 	FanjiaoAlbumID  NumberProp      `json:"FanjiaoAlbumID"`
+	AudioURL        URLProp         `json:"Audio_URL"`
 	UpdateSelection MultiSelectProp `json:"Update_selection"`
 }
 
@@ -34,6 +35,15 @@ type DataSourceProperties struct {
 // JSON 章节 "区分缺失和零值"。
 type NumberProp struct {
 	Number *int `json:"number"`
+}
+
+// URLProp 是 Notion Audio_URL 字段在 payload 里的形状：
+//
+//	{"Audio_URL": {"id": "...", "type": "url", "url": "https://..."}}
+//
+// JSON 章节 "区分缺失和零值"。
+type URLProp struct {
+	URL string `json:"url"`
 }
 
 // MultiSelectProp 是 Notion multi_select 字段在 payload 里的形状：

@@ -1,0 +1,38 @@
+// audio.go —— 把 fanjiao.AudioPackage 翻译成 Notion page properties。
+// 纯函数，适合表驱动单元测试。
+package notion
+
+import (
+	"github.com/tsinglinrain/yuriaudio2notion-go/internal/fanjiao"
+	"github.com/tsinglinrain/yuriaudio2notion-go/internal/notionfields"
+)
+
+// BuildAudioProperties 根据 Fanjiao 聚合数据构造 Notion 页面属性。
+// 要求 pkg 非 nil 且 pkg.Audio 非 nil——调用方保证。
+func BuildAudioProperties(pkg *fanjiao.AudioPackage) Properties {
+	audio := pkg.Audio
+	desc := pkg.Description
+
+	// 始终写入的字段——空值让 Notion 把 cell 清空（Select→null、MultiSelect→[]）。
+	props := Properties{
+		string(notionfields.AudioName):        Title(audio.Name),
+		string(notionfields.AudioPublishDate): Date(audio.PublishDate),
+		string(notionfields.AudioPlay):        Number(float64(audio.Play)),
+		string(notionfields.AudioPlatform):    MultiSelect([]string{defaultPlatform}),
+		string(notionfields.AudioDescription): RichText(audio.Description),
+		string(notionfields.AudioSinger):      MultiSelect(desc.Singer),
+		string(notionfields.AudioLyricist):    MultiSelect(desc.Lyricist),
+		string(notionfields.AudioComposer):    MultiSelect(desc.Composer),
+		string(notionfields.AudioArranger):    MultiSelect(desc.Arranger),
+		string(notionfields.AudioMixer):       MultiSelect(desc.Mixer),
+		string(notionfields.AudioLyrics):      RichText(desc.Lyrics),
+	}
+
+	// cover 暂时没有相关函数，pass
+	// 有值才写的字段——Notion 对空 URL / 零时间会返回 400。
+	// if audio.square != "" {
+	// 	props[string(notionfields.AudioCover)] = ExternalFile(audio.Square)
+	// }
+
+	return props
+}
