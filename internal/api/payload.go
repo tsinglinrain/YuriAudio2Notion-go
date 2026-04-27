@@ -22,9 +22,10 @@ type DataSourcePayload struct {
 // 其他属性（Name / Tags / 播放 ...）Notion 也会在 payload 里带过来，
 // 但这个 handler 用不到，索性不声明。
 type DataSourceProperties struct {
-	FanjiaoAlbumID  NumberProp      `json:"FanjiaoAlbumID"`
-	AudioURL        URLProp         `json:"Audio_URL"`
-	UpdateSelection MultiSelectProp `json:"Update_selection"`
+	FanjiaoAlbumID       NumberProp      `json:"FanjiaoAlbumID"`
+	AudioURL             URLProp         `json:"Audio_URL"`
+	UpdateSelection      MultiSelectProp `json:"Update_selection"`
+	UpdateAudioSelection MultiSelectProp `json:"UpdateAudioSelection"`
 }
 
 // NumberProp 是 Notion number 字段在 payload 里的形状：

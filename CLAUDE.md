@@ -4,65 +4,181 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project context
 
-This repository is a **Go-language rewrite** of the Python project at `./YuriAudio2Notion/`. It is the user's first non-trivial Go project, used as a vehicle to learn the language while reproducing a known-good design.
+This repository is a **Go-language rewrite** of the Python project at `./YuriAudio2Notion/` — the user's first non-trivial Go project, used as a vehicle to learn Go while reproducing a known-good design.
 
-- The Python source is the **reference implementation** — its behaviour, endpoints, env-var contract, and Notion field semantics are authoritative. Read `./YuriAudio2Notion/CLAUDE.md` and `./YuriAudio2Notion/docs/ARCHITECTURE.md` before changing the Go port.
-- Go module: `github.com/tsinglinrain/yuriaudio2notion-go` (Go 1.26). Initialised on 2026-04-20.
-- HTTP framework / Notion SDK: **not yet chosen**. Layout decisions (`cmd/`, `internal/`, etc.) are still open — do not guess; ask the user before introducing one.
+- **Module**: `github.com/tsinglinrain/yuriaudio2notion-go` (Go 1.26, initialized 2026-04-20)
+- **HTTP server**: stdlib `net/http` only (no framework; `chi` / `gin` were considered and rejected for being unnecessary at this scale)
+- **Notion**: raw `net/http` against the REST API (no SDK; `jomei/notionapi` was rejected because it pins `Notion-Version: 2022-06-28` and this project targets 2026-03-11)
+- **Concurrency**: `golang.org/x/sync/errgroup` for the parallel Fanjiao Album + CV fetch
+- **Logging**: `log/slog` (stdlib, structured) — text handler in dev, JSON in prod
+- **Config**: `github.com/joho/godotenv` + a struct, fail-fast validated at startup
 
-## Working style for this repo
+The Python source remains the **behavioral reference** — endpoints, env-var contract, and Notion field semantics are authoritative; internal Go structure intentionally diverges to follow Go idioms.
 
-The user is **learning Go by doing**. They have asked specifically:
+## Working style
 
-1. **Do not auto-write or auto-edit Go source code.** When they ask "how do I do X?", answer with the *command*, the *idiomatic Go construct*, or the *step-by-step plan* — not a finished file. They want to type the code themselves.
-2. **Maintain `./learning.md`.** Every time you teach a concept, the user makes a mistake, or you diagnose an error together, append a dated entry to `./learning.md`. Group entries by topic (e.g. *modules & packages*, *errors & panics*, *goroutines & channels*, *HTTP server*, *JSON & struct tags*, *context*, *testing*). Keep entries short: the symptom / what was tried / why it failed / the fix or rule.
-3. Editing `CLAUDE.md`, `learning.md`, `README.md`, `.gitignore`, and other meta files is fine without asking — those are not "the code".
+The user is **learning Go by doing** while building this rewrite. Conventions:
 
-## Mapping from the Python reference to Go
+1. **Default to writing complete Go code**, then explaining design choices. (Early in the project the user typed code themselves; they have since shifted to "write the code, I'll read and understand"—Python ports excepted, where Go-idiomatic structure is preferred.)
+2. **Maintain `./learning.md`.** When teaching a concept, diagnosing a mistake, or making a Go-specific design decision, append to the appropriate section (e.g. *基础语法*, *类型系统与面向对象*, *并发*, *HTTP 服务端*, *JSON & struct tags*, *测试*). Keep entries short: the rule + a code example + Python contrast where useful.
+3. **Edit `CLAUDE.md`, `learning.md`, `README.md`, `.gitignore`, and other meta files freely** — those are not "the code".
+4. **Don't suggest GOPROXY mirrors** — user has good network and finds the suggestion noisy.
+5. **Idiomatic Go over Python parity** — internal structure should follow Go conventions; only external behavior (endpoints, env-var names, signature algorithm) needs to match Python.
 
-The port should preserve the Python project's layered architecture (`utils → clients → services → core → api`) and its public webhook contract. Likely Go counterparts (open for discussion with the user — do not commit to one without asking):
+## Architecture
 
-| Python | Likely Go counterpart |
-|---|---|
-| FastAPI + uvicorn | `net/http` + `chi` / `gin` / `echo` |
-| Pydantic models | plain structs with `json:"..."` tags + a validator |
-| `httpx.AsyncClient` (singleton) | a shared `*http.Client` (re-used, with timeout) |
-| `asyncio.gather` | `errgroup.Group` or a `sync.WaitGroup` + buffered channel |
-| `python-dotenv` + `os.getenv` | `github.com/joho/godotenv` + `os.Getenv`, parsed once into a config struct |
-| `notion-client` Python SDK | `github.com/jomei/notionapi` (or raw `net/http` against the REST API) |
-| `StrEnum` for Notion field names | typed `string` constants in a `notionfields` package |
-| Logging via `logging` module | `log/slog` (stdlib, structured) |
+Layered, dependencies flow upward:
 
-**Behaviour that must be preserved on the Go side:**
-
-- All seven webhook endpoints listed in `./YuriAudio2Notion/CLAUDE.md` (paths, payload shape, header/query auth via `YURI-API-KEY` / `api_key`, the `data_source_id` override extracted from `request.data["parent"]["data_source_id"]`).
-- The Fanjiao request signature: `md5(query_params + FANJIAO_SALT)` sent as the `signature` header (see `app/clients/fanjiao.py`).
-- Env-var names exactly as in `.env.template` (`FANJIAO_SALT`, `FANJIAO_BASE_URL`, `FANJIAO_CV_BASE_URL`, `FANJIAO_AUDIO_BASE_URL`, `NOTION_TOKEN`, `NOTION_DATA_SOURCE_ID`, `API_KEY`, `ENV`, `PORT`).
-- The two parallel pipelines (Album / Audio) — keep them as separate processors/services in Go too.
-
-## Commands
-
-Once `go mod init` has been run (suggest the module path `github.com/<user>/yuriaudio2notion-go` or similar — confirm with the user), the standard cycle will be:
-
-```bash
-go mod tidy            # sync deps after editing imports
-go build ./...         # compile everything
-go run ./cmd/server    # run the webhook server (path TBD when layout is chosen)
-go test ./...          # run all tests
-go test -run TestName ./path/to/pkg   # run a single test
-go vet ./...           # static checks
-gofmt -w .             # format (or: goimports -w .)
+```
+config ─→ fanjiao.Client ─→ fanjiao.Service ─┐
+                                              ├─→ api.Server ─→ cmd/server
+config ─→ notion.Client ─────────────────────┘
+notionfields                                  (used by both api & notion mappers)
 ```
 
-For the Python reference (when verifying parity), see `./YuriAudio2Notion/CLAUDE.md`.
+Two parallel pipelines mirror the Python reference:
+
+- **Album pipeline**: `fanjiao.Service.FetchAlbumPackage` (concurrent Album + CV fetch via `errgroup` + local description parse) → `notion.BuildAlbumProperties` → `notion.Client.UpdatePage`
+- **Audio pipeline**: `fanjiao.Service.FetchAudioPackage` (Audios fetch + `FindAudio` filter + audio description parse) → `notion.BuildAudioProperties` → `notion.Client.UpdatePage`
+
+`internal/api` orchestrates: each webhook handler decodes the Notion payload, extracts IDs via shared `extractAlbumID` / `extractAudioIDs` helpers, calls the appropriate fanjiao service, maps to Notion properties (full or `notion.Subset`-filtered), and PATCHes the page.
+
+## Webhook endpoints
+
+All require `YURI-API-KEY` header or `api_key` query when `API_KEY` is set in env. Implemented in `internal/api/server.go`:
+
+| Endpoint | Method | Reads from payload | Action |
+|---|---|---|---|
+| `/` | GET | — | Hello string |
+| `/health` | GET | — | Status + version + uptime + env |
+| `/webhook-data-source` | POST | `FanjiaoAlbumID` (number) | Full album sync |
+| `/webhook-data-source-update` | POST | `FanjiaoAlbumID`, `Update_selection` (multi_select) | Partial album sync |
+| `/webhook-data-source-debug` | POST | full payload | Log + echo (for inspecting Notion's payload shape) |
+| `/webhook-song` | POST | `Audio_URL` (url; parsed for `album_id` / `audio_id` query params) | Full audio sync |
+| `/webhook-song-update` | POST | `Audio_URL`, `UpdateAudioSelection` | Partial audio sync |
+
+**Intentionally not implemented** (Python had them, deemed over-engineered, removed from scope):
+- `/webhook-page` — read URL from header
+- `/webhook-url` — read URL from body
+
+## Behaviour preserved from Python
+
+- **Fanjiao request signature**: `md5(query_params + FANJIAO_SALT)` sent as the `signature` header (`internal/fanjiao/client.go`).
+- **Env-var names** exactly as in `.env.template`: `FANJIAO_SALT`, `FANJIAO_BASE_URL`, `FANJIAO_CV_BASE_URL`, `FANJIAO_AUDIO_BASE_URL`, `NOTION_TOKEN`, `NOTION_DATA_SOURCE_ID`, `API_KEY`, `ENV`, `PORT`.
+- **Notion field names** exactly as the live Notion database (`internal/notionfields/album.go` + `audio.go`).
+- **Description parsing rules** mirror `app/core/description_parser.py` and `description_audio_parser.py`.
 
 ## Repository layout
 
 ```
 .
 ├── CLAUDE.md              # this file
-├── learning.md            # running learning log — append, don't rewrite
+├── learning.md            # running Go learning log — append, don't rewrite
+├── README.md
+├── go.mod / go.sum
+├── .env / .env.template   # .env is gitignored
+├── cmd/
+│   ├── server/            # main HTTP server entrypoint (graceful shutdown)
+│   ├── probe/             # CLI smoke test for fanjiao.Client (album/CV/audios)
+│   ├── audio_probe/       # CLI smoke test for audio fetch
+│   └── sync_prob/         # end-to-end smoke: fetch fanjiao → write Notion
+├── internal/
+│   ├── api/               # HTTP server
+│   │   ├── server.go      # Server struct, routes, handlers
+│   │   ├── middleware.go  # VerifyAPIKey, LogRequests, chain
+│   │   └── payload.go     # Notion webhook payload structs
+│   ├── config/            # env-var loader (fail-fast on missing required)
+│   ├── fanjiao/           # Fanjiao API client + service + parsers
+│   │   ├── client.go      # FetchAlbum / FetchCV / FetchAudios + sign
+│   │   ├── types.go       # Album / CV / Audio + envelope[T]
+│   │   ├── service.go     # FetchAlbumPackage / FetchAudioPackage
+│   │   ├── description.go # ParseDescription (album)
+│   │   ├── audio_description.go  # ParseAudioDescription (audio)
+│   │   ├── audio.go       # FindAudio helper
+│   │   └── description_test.go
+│   ├── notion/            # Notion API client + property builders
+│   │   ├── client.go      # Client, UpdatePage, CreatePage
+│   │   ├── property.go    # Title / RichText / Number / Select / MultiSelect / ...
+│   │   ├── album.go       # BuildAlbumProperties + Subset
+│   │   └── audio.go       # BuildAudioProperties
+│   └── notionfields/      # typed string constants (AlbumField, AudioField)
 └── YuriAudio2Notion/      # Python reference implementation (do not modify)
 ```
 
-The Go code itself does not exist yet; when it is added, update this section to describe the chosen layout (`cmd/`, `internal/`, etc.).
+## Commands
+
+```bash
+# Build / verify
+go build ./...                          # compile everything
+go vet ./...                            # static checks
+gofmt -w . && goimports -w .            # format + organize imports
+staticcheck ./...                       # optional, third-party
+
+# Run
+go run ./cmd/server                     # webhook server on :PORT
+go run ./cmd/probe <album_id>           # Fanjiao album+CV probe
+go run ./cmd/sync_prob <album_id> <page_id>   # end-to-end probe
+
+# Test
+go test ./...                           # all tests
+go test -v ./internal/fanjiao           # one package, verbose
+go test -run TestParseDescription ./internal/fanjiao   # one test
+go test -cover ./...                    # coverage
+
+# Dependencies
+go mod tidy                             # sync go.mod after import edits
+```
+
+### Running against Notion API from China
+
+`api.notion.com` is GFW-blocked (typical symptom: `wsarecv: An existing connection was forcibly closed by the remote host`, see `learning.md`). Set `HTTPS_PROXY` env var before running anything that hits Notion:
+
+```powershell
+# PowerShell
+$env:HTTPS_PROXY="http://127.0.0.1:7890"   # Clash default port
+go run ./cmd/server
+```
+
+Go's `http.DefaultTransport` reads `HTTPS_PROXY` automatically — no code change needed.
+
+## Known gaps
+
+- **Tests**: only `internal/fanjiao/description_test.go` exists. `audio_description.go` and the Notion property builders have no unit tests yet.
+- **Docker / deployment**: not yet set up. Python version has `docker compose`; Go version doesn't.
+- **Audio URL field validation**: only checks for empty `album_id` / `audio_id` query params; doesn't verify they're numeric.
+
+## Cover image uploads
+
+Implemented via Notion's 3-step file upload flow (`internal/notion/client.go`):
+
+1. `Client.CreateFileUpload(ctx, filename)` — `POST /v1/file_uploads` to allocate a single-part slot.
+2. `Client.SendFileUpload(ctx, id, filename, contentType, body)` — `POST /v1/file_uploads/{id}/send` with multipart/form-data.
+3. Reference the returned `file_upload_id` in property body via `notion.UploadedFile(name, id)`.
+
+Convenience: `Client.UploadFileFromURL(ctx, srcURL)` does download + upload in one call, returning the `file_upload_id`.
+
+**Best-effort policy**: handlers (`server.uploadAlbumCovers`, `uploadAudioCover`) treat upload failures as non-fatal — they log a warning, leave the cover ID empty, and `BuildAlbumProperties` / `BuildAudioProperties` skip writing the field. This way a CDN hiccup doesn't block name/play/tags from updating.
+
+**For partial-update endpoints**, the helpers take an optional `wantedFields map[string]bool` so we don't waste bandwidth uploading covers that won't be in the `Update_selection` set.
+
+**Recommended env for China**: set `NO_PROXY` so Fanjiao CDN downloads bypass the Notion proxy:
+```powershell
+$env:NO_PROXY="*.rela.me,*.fanjiao.cn,*.fanjiao.co"
+```
+
+## Mapping reference (Python → Go)
+
+| Python | Go (chosen) |
+|---|---|
+| FastAPI + uvicorn | stdlib `net/http` + custom `internal/api` package |
+| Pydantic models | plain structs with `json:"..."` tags (no separate validator; field-presence checks in handler) |
+| `httpx.AsyncClient` (singleton) | `*http.Client` reused, `Timeout` set explicitly |
+| `asyncio.gather` | `golang.org/x/sync/errgroup` (`g.Go(...)` + `g.Wait()`) |
+| `python-dotenv` + `os.getenv` | `github.com/joho/godotenv` + `os.Getenv`, parsed once into `Config` struct |
+| `notion-client` Python SDK | raw `net/http` (`internal/notion/client.go`) |
+| `StrEnum` for Notion field names | `type AlbumField string` + `const(...)` block |
+| `@decorator` for auth | middleware function `func(http.Handler) http.Handler` + `chain(...)` combinator |
+| `logging` module | `log/slog` (stdlib, structured) |
+| `try/except` exception flow | explicit `if err != nil { return ... }` |
+
+For Python reference details (when verifying parity), see `./YuriAudio2Notion/CLAUDE.md`.

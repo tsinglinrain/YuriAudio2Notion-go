@@ -1,16 +1,19 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/tsinglinrain/yuriaudio2notion-go/internal/config"
 	"github.com/tsinglinrain/yuriaudio2notion-go/internal/fanjiao"
 	"github.com/tsinglinrain/yuriaudio2notion-go/internal/notion"
+	"github.com/tsinglinrain/yuriaudio2notion-go/internal/notionfields"
 )
 
 // appVersion 是编译进二进制的版本号。要换成 git tag 注入，用：
@@ -57,6 +60,8 @@ func (s *Server) Handler() http.Handler {
 		authOnly(http.HandlerFunc(s.handleWebhookDataSourceDebug)))
 	mux.Handle("POST /webhook-song",
 		authOnly(http.HandlerFunc(s.handleWebhookSong)))
+	mux.Handle("POST /webhook-song-update",
+		authOnly(http.HandlerFunc(s.handleWebhookSongUpdate)))
 	// 最外层包一条访问日志中间件——所有路径都记
 	return LogRequests()(mux)
 }
@@ -117,8 +122,11 @@ func (s *Server) handleWebhookDataSource(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// 2. 映射 + 3. 写 Notion
-	props := notion.BuildAlbumProperties(pkg)
+	// 2. 上传 cover（best-effort, 失败时 ID 留空, 该字段不会被写入 Notion）
+	covers := s.uploadAlbumCovers(ctx, pkg.Album, nil)
+
+	// 3. 映射 + 4. 写 Notion
+	props := notion.BuildAlbumProperties(pkg, covers)
 	if err := s.notion.UpdatePage(ctx, pageID, props); err != nil {
 		slog.ErrorContext(ctx, "update notion", "err", err)
 		writeJSON(w, http.StatusBadGateway, map[string]string{
@@ -173,8 +181,12 @@ func (s *Server) handleWebhookDataSourceUpdate(w http.ResponseWriter, r *http.Re
 		return
 	}
 
+	// 只上传勾选了的 cover 字段——避免给 partial 更新浪费 3 次上传带宽
+	wanted := makeStringSet(selectedNames)
+	covers := s.uploadAlbumCovers(ctx, pkg.Album, wanted)
+
 	// 先 build 全量，再 Subset 挑出勾选的那些——和 Python 版的 build_partial_properties 行为等价。
-	all := notion.BuildAlbumProperties(pkg)
+	all := notion.BuildAlbumProperties(pkg, covers)
 	partial := notion.Subset(all, selectedNames)
 
 	// 勾选了但我们 builder 没覆盖的字段 → partial 会比 selectedNames 短
@@ -265,8 +277,11 @@ func (s *Server) handleWebhookSong(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 2. 映射 + 3. 写 Notion
-	props := notion.BuildAudioProperties(pkg)
+	// 2. 上传 cover (best-effort)
+	coverID := s.uploadAudioCover(ctx, pkg.Audio, nil)
+
+	// 3. 映射 + 4. 写 Notion
+	props := notion.BuildAudioProperties(pkg, coverID)
 	if err := s.notion.UpdatePage(ctx, pageID, props); err != nil {
 		slog.ErrorContext(ctx, "update notion", "err", err)
 		writeJSON(w, http.StatusBadGateway, map[string]string{
@@ -279,6 +294,84 @@ func (s *Server) handleWebhookSong(w http.ResponseWriter, r *http.Request) {
 		"status":  "success",
 		"message": "audio synced",
 		"audio":   pkg.Audio.Name,
+	})
+}
+
+// handleWebhookSongUpdate 对应 Python 版 /webhook-song-update。
+// 与 /webhook-song 的唯一区别：只更新 payload 里 UpdateAudioSelection 勾选的那些字段。
+// 适用场景：歌曲数据已经存在，只想刷新某几个字段（例如只刷新"播放"和"演唱"）。
+func (s *Server) handleWebhookSongUpdate(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	payload, ok := decodeWebhookPayload(w, r)
+	if !ok {
+		return
+	}
+	albumID, audioID, ok := extractAudioIDs(w, payload)
+	if !ok {
+		return
+	}
+	pageID := payload.Data.ID
+
+	// 勾选为空 → 直接返回，不去拉 Fanjiao 也不写 Notion，省一次 API 调用
+	selectedNames := payload.Data.Properties.UpdateAudioSelection.Names()
+	if len(selectedNames) == 0 {
+		slog.InfoContext(ctx, "no update fields selected",
+			"page_id", pageID, "album_id", albumID, "audio_id", audioID)
+		writeJSON(w, http.StatusOK, map[string]string{
+			"status": "info", "message": "no update fields selected",
+		})
+		return
+	}
+
+	slog.InfoContext(ctx, "webhook-song-update accepted",
+		"page_id", pageID, "album_id", albumID, "audio_id", audioID)
+
+	// 1. 拉 Fanjiao 数据（即使只更新一部分字段，还是要拉完整的，因为某些字段依赖其他字段的派生）
+	pkg, err := s.fjService.FetchAudioPackage(ctx, albumID, audioID)
+	if err != nil {
+		slog.ErrorContext(ctx, "fetch fanjiao audio", "err", err)
+		writeJSON(w, http.StatusBadGateway, map[string]string{
+			"status": "error", "message": "failed to fetch fanjiao audio data",
+		})
+		return
+	}
+
+	// 2. 只在勾选了 cover 时才上传——audio 只有一个 cover 字段
+	wanted := makeStringSet(selectedNames)
+	coverID := s.uploadAudioCover(ctx, pkg.Audio, wanted)
+
+	// 先 build 全量，再 Subset 挑出勾选的那些——和 Python 版的 build_partial_properties 行为等价。
+	all := notion.BuildAudioProperties(pkg, coverID)
+	partial := notion.Subset(all, selectedNames)
+
+	// 勾选了但我们 builder 没覆盖的字段 → partial 会比 selectedNames 短
+	if len(partial) < len(selectedNames) {
+		skipped := findMissing(selectedNames, partial)
+		slog.WarnContext(ctx, "some selected fields not in builder output", "skipped", skipped)
+	}
+
+	if len(partial) == 0 {
+		writeJSON(w, http.StatusOK, map[string]string{
+			"status": "warning", "message": "no matching fields in builder output",
+		})
+		return
+	}
+
+	// 3. 写 Notion
+	if err := s.notion.UpdatePage(ctx, pageID, partial); err != nil {
+		slog.ErrorContext(ctx, "update notion", "err", err)
+		writeJSON(w, http.StatusBadGateway, map[string]string{
+			"status": "error", "message": "failed to update notion page",
+		})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":  "success",
+		"message": "audio partially synced",
+		"audio":   pkg.Audio.Name,
+		"updated": selectedNames,
 	})
 }
 
@@ -332,6 +425,72 @@ func extractAlbumID(w http.ResponseWriter, payload DataSourceWebhook) (string, b
 		return "", false
 	}
 	return strconv.Itoa(*payload.Data.Properties.FanjiaoAlbumID.Number), true
+}
+
+// uploadAlbumCovers 并发上传 album 三个 cover 变体到 Notion, 返回 file_upload_id 集合.
+//
+// **best-effort**: 任一上传失败只 warn log, 对应 ID 留空 → BuildAlbumProperties
+// 看到空 ID 不写该字段 → Notion 已有的 cover 不被覆盖. cover 是非关键字段, 不应阻塞
+// name/play/tags 等核心字段的更新.
+//
+// wantedFields 不为 nil 时, 只上传字段名在 set 中的那些 cover (用于 partial-update,
+// 避免给没勾选的 cover 也浪费一次上传). 为 nil = 上传全部.
+//
+// 并发安全: 三个 goroutine 各写 ids 的不同字段, 彼此无竞争; wg.Wait() happens-after
+// 所有 goroutine 的 wg.Done(), 保证返回时所有写入对调用方可见.
+func (s *Server) uploadAlbumCovers(ctx context.Context, album *fanjiao.Album, wantedFields map[string]bool) notion.AlbumCoverIDs {
+	var (
+		ids notion.AlbumCoverIDs
+		wg  sync.WaitGroup
+	)
+	upload := func(srcURL, fieldName string, dst *string) {
+		defer wg.Done()
+		if srcURL == "" {
+			return
+		}
+		if wantedFields != nil && !wantedFields[fieldName] {
+			return
+		}
+		id, err := s.notion.UploadFileFromURL(ctx, srcURL)
+		if err != nil {
+			slog.WarnContext(ctx, "upload album cover failed",
+				"field", fieldName, "src", srcURL, "err", err)
+			return
+		}
+		*dst = id
+	}
+	wg.Add(3)
+	go upload(album.Cover, string(notionfields.AlbumCover), &ids.Cover)
+	go upload(album.Horizontal, string(notionfields.AlbumCoverHorizontal), &ids.Horizontal)
+	go upload(album.Square, string(notionfields.AlbumCoverSquare), &ids.Square)
+	wg.Wait()
+	return ids
+}
+
+// uploadAudioCover 上传单集音频的 cover 到 Notion.
+// 同样 best-effort, 失败返回 "" → BuildAudioProperties 不写该字段.
+func (s *Server) uploadAudioCover(ctx context.Context, audio *fanjiao.Audio, wantedFields map[string]bool) string {
+	if audio.Cover == "" {
+		return ""
+	}
+	if wantedFields != nil && !wantedFields[string(notionfields.AudioCover)] {
+		return ""
+	}
+	id, err := s.notion.UploadFileFromURL(ctx, audio.Cover)
+	if err != nil {
+		slog.WarnContext(ctx, "upload audio cover failed", "src", audio.Cover, "err", err)
+		return ""
+	}
+	return id
+}
+
+// makeStringSet 把 []string 翻成 map[string]bool, 方便 O(1) 查 "在不在".
+func makeStringSet(xs []string) map[string]bool {
+	set := make(map[string]bool, len(xs))
+	for _, x := range xs {
+		set[x] = true
+	}
+	return set
 }
 
 // extractAudioIDs 从 payload 的 AudioURL 解出 album_id 和 audio_id。

@@ -44,7 +44,25 @@ func main() {
 	log.Printf("fanjiao ok: album=%q cvs=%d episodes=%d tags=%v",
 		pkg.Album.Name, len(pkg.CVs), pkg.Description.EpisodeCount, pkg.Description.Tags)
 
-	props := notion.BuildAlbumProperties(pkg)
+	// 串行上传 3 个 cover；probe 简化处理, 任一失败直接报错（生产 server 走 best-effort）
+	covers := notion.AlbumCoverIDs{}
+	uploadCover := func(label, url string) string {
+		if url == "" {
+			return ""
+		}
+		id, err := notionClient.UploadFileFromURL(ctx, url)
+		if err != nil {
+			log.Printf("upload %s cover failed: %v (continuing)", label, err)
+			return ""
+		}
+		log.Printf("uploaded %s cover, file_upload_id=%s", label, id)
+		return id
+	}
+	covers.Cover = uploadCover("vertical", pkg.Album.Cover)
+	covers.Horizontal = uploadCover("horizontal", pkg.Album.Horizontal)
+	covers.Square = uploadCover("square", pkg.Album.Square)
+
+	props := notion.BuildAlbumProperties(pkg, covers)
 	if err := notionClient.UpdatePage(ctx, pageID, props); err != nil {
 		log.Fatalf("update notion: %v", err)
 	}
