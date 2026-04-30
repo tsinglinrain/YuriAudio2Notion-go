@@ -11,6 +11,7 @@ import (
 	"context"
 	"log"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/tsinglinrain/yuriaudio2notion-go/internal/config"
@@ -34,7 +35,9 @@ func main() {
 	fjService := fanjiao.NewService(fjClient)
 	notionClient := notion.New(cfg)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	// ctx 90s: cover 上传每张 ~10-15s, 3 张并发后大约 15-20s,
+	// 加上 fanjiao fetch + Notion UpdatePage, 给到 90s 是宽裕的兜底.
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
 	pkg, err := fjService.FetchAlbumPackage(ctx, albumID)
@@ -44,23 +47,31 @@ func main() {
 	log.Printf("fanjiao ok: album=%q cvs=%d episodes=%d tags=%v",
 		pkg.Album.Name, len(pkg.CVs), pkg.Description.EpisodeCount, pkg.Description.Tags)
 
-	// 串行上传 3 个 cover；probe 简化处理, 任一失败直接报错（生产 server 走 best-effort）
-	covers := notion.AlbumCoverIDs{}
-	uploadCover := func(label, url string) string {
+	// 并发上传 3 个 cover——和 server 端 uploadAlbumCovers 同款套路.
+	// 任一失败 ID 留空, BuildAlbumProperties 看到空就不写该字段, 不阻塞其他更新.
+	var (
+		covers notion.AlbumCoverIDs
+		wg     sync.WaitGroup
+	)
+	uploadCover := func(label, url, suffix string, dst *string) {
+		defer wg.Done()
 		if url == "" {
-			return ""
+			return
 		}
-		id, err := notionClient.UploadFileFromURL(ctx, url)
+		baseName := pkg.Album.Name + suffix
+		id, err := notionClient.UploadFileFromURL(ctx, url, baseName)
 		if err != nil {
 			log.Printf("upload %s cover failed: %v (continuing)", label, err)
-			return ""
+			return
 		}
 		log.Printf("uploaded %s cover, file_upload_id=%s", label, id)
-		return id
+		*dst = id
 	}
-	covers.Cover = uploadCover("vertical", pkg.Album.Cover)
-	covers.Horizontal = uploadCover("horizontal", pkg.Album.Horizontal)
-	covers.Square = uploadCover("square", pkg.Album.Square)
+	wg.Add(3)
+	go uploadCover("vertical", pkg.Album.Cover, "_cover", &covers.Cover)
+	go uploadCover("horizontal", pkg.Album.Horizontal, "_horizontal", &covers.Horizontal)
+	go uploadCover("square", pkg.Album.Square, "_square", &covers.Square)
+	wg.Wait()
 
 	props := notion.BuildAlbumProperties(pkg, covers)
 	if err := notionClient.UpdatePage(ctx, pageID, props); err != nil {

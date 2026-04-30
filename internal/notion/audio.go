@@ -9,7 +9,10 @@ import (
 
 // BuildAudioProperties 根据 Fanjiao 聚合数据构造 Notion 页面属性。
 // 要求 pkg 非 nil 且 pkg.Audio 非 nil——调用方保证。
-func BuildAudioProperties(pkg *fanjiao.AudioPackage) Properties {
+//
+// coverID 是上传 audio cover 后拿到的 Notion file_upload_id;
+// 空字符串表示"该字段不写"(handler 上传失败时会传空).
+func BuildAudioProperties(pkg *fanjiao.AudioPackage, coverID string) Properties {
 	audio := pkg.Audio
 	desc := pkg.Description
 
@@ -28,11 +31,9 @@ func BuildAudioProperties(pkg *fanjiao.AudioPackage) Properties {
 		string(notionfields.AudioLyrics):      RichText(desc.Lyrics),
 	}
 
-	// cover 暂时没有相关函数，pass
-	// 有值才写的字段——Notion 对空 URL / 零时间会返回 400。
-	// if audio.square != "" {
-	// 	props[string(notionfields.AudioCover)] = ExternalFile(audio.Square)
-	// }
+	if coverID != "" {
+		props[string(notionfields.AudioCover)] = UploadedFile("cover", coverID)
+	}
 
 	return props
 }

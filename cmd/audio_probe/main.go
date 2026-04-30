@@ -45,7 +45,18 @@ func main() {
 	log.Printf("fanjiao ok: audio=%q  episodes=%q tags=%q",
 		pkg.Audio.Name, pkg.Description.Singer[0], pkg.Description.Composer[0])
 
-	props := notion.BuildAudioProperties(pkg)
+	// 上传 cover (best-effort)
+	var coverID string
+	if pkg.Audio.Cover != "" {
+		coverID, err = notionClient.UploadFileFromURL(ctx, pkg.Audio.Cover, pkg.Audio.Name+"_cover")
+		if err != nil {
+			log.Printf("upload audio cover failed: %v (continuing)", err)
+		} else {
+			log.Printf("uploaded audio cover, file_upload_id=%s", coverID)
+		}
+	}
+
+	props := notion.BuildAudioProperties(pkg, coverID)
 	if err := notionClient.UpdatePage(ctx, pageID, props); err != nil {
 		log.Fatalf("update notion: %v", err)
 	}

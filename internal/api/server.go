@@ -443,7 +443,9 @@ func (s *Server) uploadAlbumCovers(ctx context.Context, album *fanjiao.Album, wa
 		ids notion.AlbumCoverIDs
 		wg  sync.WaitGroup
 	)
-	upload := func(srcURL, fieldName string, dst *string) {
+	// 三个 cover 共享 album 名前缀, 但后缀不同——base name 由 (album.Name + suffix) 拼成,
+	// 真正的扩展 ".png"/".jpg" 由 UploadFileFromURL 内部探测后追加.
+	upload := func(srcURL, fieldName, suffix string, dst *string) {
 		defer wg.Done()
 		if srcURL == "" {
 			return
@@ -451,7 +453,8 @@ func (s *Server) uploadAlbumCovers(ctx context.Context, album *fanjiao.Album, wa
 		if wantedFields != nil && !wantedFields[fieldName] {
 			return
 		}
-		id, err := s.notion.UploadFileFromURL(ctx, srcURL)
+		baseName := album.Name + suffix
+		id, err := s.notion.UploadFileFromURL(ctx, srcURL, baseName)
 		if err != nil {
 			slog.WarnContext(ctx, "upload album cover failed",
 				"field", fieldName, "src", srcURL, "err", err)
@@ -460,9 +463,9 @@ func (s *Server) uploadAlbumCovers(ctx context.Context, album *fanjiao.Album, wa
 		*dst = id
 	}
 	wg.Add(3)
-	go upload(album.Cover, string(notionfields.AlbumCover), &ids.Cover)
-	go upload(album.Horizontal, string(notionfields.AlbumCoverHorizontal), &ids.Horizontal)
-	go upload(album.Square, string(notionfields.AlbumCoverSquare), &ids.Square)
+	go upload(album.Cover, string(notionfields.AlbumCover), "_cover", &ids.Cover)
+	go upload(album.Horizontal, string(notionfields.AlbumCoverHorizontal), "_horizontal", &ids.Horizontal)
+	go upload(album.Square, string(notionfields.AlbumCoverSquare), "_square", &ids.Square)
 	wg.Wait()
 	return ids
 }
@@ -476,7 +479,7 @@ func (s *Server) uploadAudioCover(ctx context.Context, audio *fanjiao.Audio, wan
 	if wantedFields != nil && !wantedFields[string(notionfields.AudioCover)] {
 		return ""
 	}
-	id, err := s.notion.UploadFileFromURL(ctx, audio.Cover)
+	id, err := s.notion.UploadFileFromURL(ctx, audio.Cover, audio.Name+"_cover")
 	if err != nil {
 		slog.WarnContext(ctx, "upload audio cover failed", "src", audio.Cover, "err", err)
 		return ""

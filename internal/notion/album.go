@@ -11,9 +11,21 @@ const (
 	defaultPlatform = "饭角"
 )
 
+// AlbumCoverIDs 持有 3 个 cover 变体的 Notion file_upload_id.
+// 任一为空表示"该字段不写"——handler 上传失败时静默跳过, 让其他字段照常更新.
+type AlbumCoverIDs struct {
+	Cover      string // 竖版
+	Horizontal string // 横版
+	Square     string // 方版
+}
+
 // BuildAlbumProperties 根据 Fanjiao 聚合数据构造 Notion 页面属性。
 // 要求 pkg 非 nil 且 pkg.Album 非 nil——调用方保证。
-func BuildAlbumProperties(pkg *fanjiao.AlbumPackage) Properties {
+//
+// covers 是上传 cover 后拿到的 file_upload_id 集合.调用方负责先调
+// notion.Client.UploadFileFromURL 把图传上去,再把 IDs 传进来.
+// 这样这个函数仍是纯函数,可以单测.
+func BuildAlbumProperties(pkg *fanjiao.AlbumPackage, covers AlbumCoverIDs) Properties {
 	album := pkg.Album
 	desc := pkg.Description
 	mainCVs, mainRoles, suppCVs, suppRoles := splitCVs(pkg.CVs)
@@ -39,16 +51,16 @@ func BuildAlbumProperties(pkg *fanjiao.AlbumPackage) Properties {
 		string(notionfields.AlbumPlatform):              MultiSelect([]string{defaultPlatform}),
 	}
 
-	// 有值才写的字段——Notion 对空 URL / 零时间会返回 400。
-	// if album.Cover != "" {
-	// 	props[string(notionfields.AlbumCover)] = ExternalFile(album.Cover)
-	// }
-	// if album.Horizontal != "" {
-	// 	props[string(notionfields.AlbumCoverHorizontal)] = ExternalFile(album.Horizontal)
-	// }
-	// if album.Square != "" {
-	// 	props[string(notionfields.AlbumCoverSquare)] = ExternalFile(album.Square)
-	// }
+	// 有 file_upload_id 才写——empty 表示上传失败/跳过,不覆盖 Notion 现有值.
+	if covers.Cover != "" {
+		props[string(notionfields.AlbumCover)] = UploadedFile("cover", covers.Cover)
+	}
+	if covers.Horizontal != "" {
+		props[string(notionfields.AlbumCoverHorizontal)] = UploadedFile("cover_horizontal", covers.Horizontal)
+	}
+	if covers.Square != "" {
+		props[string(notionfields.AlbumCoverSquare)] = UploadedFile("cover_square", covers.Square)
+	}
 
 	return props
 }

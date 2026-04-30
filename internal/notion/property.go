@@ -69,13 +69,22 @@ func Date(start time.Time) H {
 	}
 }
 
-// 先上传至Notion, 获取file_upload_id, 这里传入file_upload_id.
-func ExternalFile(file_upload_id string) H {
+// UploadedFile 构造 files 字段, 引用一个之前已通过 client.UploadFileFromURL
+// 上传到 Notion 的 file_upload_id.
+//
+// Notion API body 形状：
+//   {"files": [{"name": "...", "type": "file_upload", "file_upload": {"id": "..."}}]}
+//
+// 注意 file_upload 是 object 不是字符串——之前我把它写错了，会被 Notion 拒.
+func UploadedFile(name, fileUploadID string) H {
 	return H{
 		"files": []H{
 			{
-				"type":        "file_upload",
-				"file_upload": file_upload_id,
+				"name": name,
+				"type": "file_upload",
+				"file_upload": H{
+					"id": fileUploadID,
+				},
 			},
 		},
 	}
