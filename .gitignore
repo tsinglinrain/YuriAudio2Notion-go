@@ -37,6 +37,10 @@ go.work.sum
 resp.json
 *.dump.json
 
+# cover 上传缓存（url → file_upload_id），运行时生成，含部署/工作区独有内容
+cover_cache.json
+cover_cache.json.tmp
+
 # ====== 引用仓库（有自己的 .git，不应嵌入本仓库）======
 YuriAudio2Notion/
 

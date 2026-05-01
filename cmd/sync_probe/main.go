@@ -35,8 +35,15 @@ func main() {
 	fjService := fanjiao.NewService(fjClient)
 	notionClient := notion.New(cfg)
 
-	// ctx 90s: cover 上传每张 ~10-15s, 3 张并发后大约 15-20s,
+	// 共用 server 同款 cover cache 文件——重复跑 probe 时直接命中, 不重传.
+	coverCache, err := notion.NewCoverCache(notionClient, "cover_cache.json")
+	if err != nil {
+		log.Fatalf("load cover cache: %v", err)
+	}
+
+	// ctx 90s: cover 首次上传每张 ~10-15s, 3 张并发后大约 15-20s,
 	// 加上 fanjiao fetch + Notion UpdatePage, 给到 90s 是宽裕的兜底.
+	// 缓存命中时整体 < 5s.
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
@@ -59,7 +66,7 @@ func main() {
 			return
 		}
 		baseName := pkg.Album.Name + suffix
-		id, err := notionClient.UploadFileFromURL(ctx, url, baseName)
+		id, err := coverCache.Upload(ctx, url, baseName)
 		if err != nil {
 			log.Printf("upload %s cover failed: %v (continuing)", label, err)
 			return

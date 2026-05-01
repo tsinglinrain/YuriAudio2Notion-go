@@ -24,20 +24,22 @@ const appVersion = "0.1.0"
 // Server 聚合 HTTP 层需要的依赖。依赖注入：由 main.go 传进来，
 // 不在这里自己 new——方便测试时替换为 fake。
 type Server struct {
-	cfg       *config.Config
-	fjService *fanjiao.Service
-	notion    *notion.Client
+	cfg        *config.Config
+	fjService  *fanjiao.Service
+	notion     *notion.Client
+	coverCache *notion.CoverCache // 已上传 cover 的 url → file_upload_id 持久化缓存
 
 	startTime time.Time // /health 计算 uptime 用
 }
 
 // NewServer 构造 Server。
-func NewServer(cfg *config.Config, fjService *fanjiao.Service, notionClient *notion.Client) *Server {
+func NewServer(cfg *config.Config, fjService *fanjiao.Service, notionClient *notion.Client, coverCache *notion.CoverCache) *Server {
 	return &Server{
-		cfg:       cfg,
-		fjService: fjService,
-		notion:    notionClient,
-		startTime: time.Now(),
+		cfg:        cfg,
+		fjService:  fjService,
+		notion:     notionClient,
+		coverCache: coverCache,
+		startTime:  time.Now(),
 	}
 }
 
@@ -445,6 +447,8 @@ func (s *Server) uploadAlbumCovers(ctx context.Context, album *fanjiao.Album, wa
 	)
 	// 三个 cover 共享 album 名前缀, 但后缀不同——base name 由 (album.Name + suffix) 拼成,
 	// 真正的扩展 ".png"/".jpg" 由 UploadFileFromURL 内部探测后追加.
+	//
+	// coverCache.Upload 内部: 先查缓存 + 校验 → 命中就 ~500ms 返回; 否则真上传.
 	upload := func(srcURL, fieldName, suffix string, dst *string) {
 		defer wg.Done()
 		if srcURL == "" {
@@ -454,7 +458,7 @@ func (s *Server) uploadAlbumCovers(ctx context.Context, album *fanjiao.Album, wa
 			return
 		}
 		baseName := album.Name + suffix
-		id, err := s.notion.UploadFileFromURL(ctx, srcURL, baseName)
+		id, err := s.coverCache.Upload(ctx, srcURL, baseName)
 		if err != nil {
 			slog.WarnContext(ctx, "upload album cover failed",
 				"field", fieldName, "src", srcURL, "err", err)
@@ -479,7 +483,7 @@ func (s *Server) uploadAudioCover(ctx context.Context, audio *fanjiao.Audio, wan
 	if wantedFields != nil && !wantedFields[string(notionfields.AudioCover)] {
 		return ""
 	}
-	id, err := s.notion.UploadFileFromURL(ctx, audio.Cover, audio.Name+"_cover")
+	id, err := s.coverCache.Upload(ctx, audio.Cover, audio.Name+"_cover")
 	if err != nil {
 		slog.WarnContext(ctx, "upload audio cover failed", "src", audio.Cover, "err", err)
 		return ""

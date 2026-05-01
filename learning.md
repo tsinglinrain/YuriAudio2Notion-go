@@ -16,6 +16,7 @@
 - [HTTP 服务端](#http-服务端)
 - [HTTP 客户端](#http-客户端)
 - [JSON 与 struct tags](#json-与-struct-tags)
+- [文件 IO 与持久化](#文件-io-与持久化)
 - [配置与环境变量](#配置与环境变量)
 - [分层与职责](#分层与职责)
 - [日志](#日志)
@@ -992,6 +993,71 @@ if err := g.Wait(); err != nil {
 
 **关键**：handler 里共享的东西（`*fanjiao.Client`、`*notion.Client`）必须**并发安全**——都是单例、方法内部只读/持有 `*http.Client`，天然安全。
 
+### `sync.RWMutex`：读多写少的锁（2026-04-27）
+
+`sync.Mutex` 是**互斥锁**——同一时刻只允许一个持有者，读写不分。`sync.RWMutex` 是**读写锁**——读和读不互斥，但写排他：
+
+| API | 作用 |
+|---|---|
+| `Lock()` / `Unlock()` | 写锁：独占，连读也阻塞 |
+| `RLock()` / `RUnlock()` | 读锁：可以多个 goroutine **同时持有** |
+
+```go
+type CoverCache struct {
+    mu      sync.RWMutex
+    entries map[string]string
+}
+
+func (c *CoverCache) Get(k string) (string, bool) {
+    c.mu.RLock()              // ← 多个 Get 可以并发
+    defer c.mu.RUnlock()
+    v, ok := c.entries[k]
+    return v, ok
+}
+
+func (c *CoverCache) Set(k, v string) {
+    c.mu.Lock()               // ← 此时所有读、写都阻塞
+    defer c.mu.Unlock()
+    c.entries[k] = v
+}
+```
+
+**什么时候选哪个**：
+
+- **`Mutex`**：默认。读写比例平均、临界区很短、想要最简单的正确性 → 一律用 `Mutex`。
+- **`RWMutex`**：明确知道**读远多于写**（典型的缓存、配置）→ 用读锁能让 N 个 goroutine 真正并发读，吞吐量提升。
+
+**陷阱**：
+
+1. **不能"升级"**——拿了 `RLock()` 后再 `Lock()` 会死锁。
+2. **不能递归**——同 goroutine 二次 `Lock()` 也死锁。
+3. **`RWMutex` 比 `Mutex` 略贵**——读锁要维护读者计数。**临界区极短时 `Mutex` 反而更快**。RWMutex 的优势只在"持锁时间长 + 读者多"才显现。
+
+项目里 `CoverCache` 用 `RWMutex`：cache hit 频率远高于上传，多个 webhook 并发读 cache 不该互相阻塞。
+
+### "持有 state 的 struct + 锁"——Go 写线程安全组件的标配
+
+Go 没有 `synchronized class` 关键字（Java）也没有 GIL（Python）。需要并发安全的有状态组件，**自己用 mutex 包**：
+
+```go
+type SafeXxx struct {
+    mu     sync.Mutex      // 或 sync.RWMutex
+    state  someStateType
+}
+
+func (s *SafeXxx) DoSomething() {
+    s.mu.Lock()
+    defer s.mu.Unlock()
+    // 读写 s.state
+}
+```
+
+stdlib 里大量例子：`sync.Map`、`bytes.Buffer`、`expvar.Map`。模式都一样：**字段第一个放 `mu sync.Mutex`，所有方法 `defer mu.Unlock()` 防遗漏**。
+
+记住对照：
+- **无状态组件**（如 `*notion.Client`、`*fanjiao.Client`）：方法只读 receiver 字段、内部用 `*http.Client`（自身并发安全）→ **不需要锁**。
+- **有状态组件**（如 `*CoverCache`、计数器、连接池）：方法读写共享字段 → **必须锁**。
+
 ---
 
 ## HTTP 服务端
@@ -1256,6 +1322,111 @@ func (c *Client) FetchAlbum(...) (*Album, error) {
 }
 ```
 协议细节（code/message 判别）封装在客户端内部；上层调用者只看业务数据 or error。
+
+---
+
+## 文件 IO 与持久化
+
+> 写 `internal/notion/cover_cache.go` 时总结（2026-04-27）。
+
+### 标配套路：`.tmp + rename` 原子写
+
+把"内存里的状态"持久化到磁盘文件时，**绝不要直接 `os.WriteFile(path, data, ...)`**。原因：
+
+```
+WriteFile 内部：
+  open(path, O_WRONLY|O_CREATE|O_TRUNC)   ← 文件被截断为 0 字节
+  write(data)                              ← 进程在此刻挂掉就完了
+  close()
+```
+
+如果进程在 write 中途被 kill / Ctrl+C / 断电，磁盘上的文件**只剩前面一截字节**——下次启动 `json.Unmarshal` 直接报错，整份缓存丢光。
+
+**正确做法：先写临时文件，再 rename 覆盖**。
+
+```go
+func (c *CoverCache) flushLocked() error {
+    data, err := json.MarshalIndent(c.entries, "", "  ")
+    if err != nil { return err }
+
+    tmp := c.path + ".tmp"
+    if err := os.WriteFile(tmp, data, 0o644); err != nil {
+        return err
+    }
+    return os.Rename(tmp, c.path)   // ← 原子操作
+}
+```
+
+中途挂掉的两种状态：
+
+- 写 `.tmp` 写到一半 → `.tmp` 是垃圾，**`c.path` 还是上次的有效内容**，没坏。
+- `Rename` 是**单一系统调用**——POSIX 保证它要么成功（指向新内容）要么失败（指向旧内容）。**没有"半完成"中间态**。
+
+NTFS / Windows 也基本保证（`MoveFileEx` + `MOVEFILE_REPLACE_EXISTING`）。Go 的 `os.Rename` 跨平台都按这个语义处理。
+
+### 这是 Unix / Go 社区的标配
+
+**几乎所有"持久化状态到文件"的代码**都用这套路：
+
+- 配置热重载（reloader 写完临时文件再 rename）
+- log rotation（先写新文件，rename 替换）
+- 数据库（SQLite 的 WAL → main DB 切换）
+- 缓存持久化（本项目的 CoverCache）
+- atomic publish 任何东西
+
+**记住一个心智模型**：「文件名」是**指针**，rename = "切换指针指向"。直接覆写文件是修改指针指向的内容（中途可能被打断）。
+
+### 文件权限：八进制字面量 `0o644`
+
+```go
+os.WriteFile(tmp, data, 0o644)   // 推荐: 0o 前缀（Go 1.13+）
+os.WriteFile(tmp, data, 0644)    // 老写法: 容易被误读为十进制
+```
+
+`0o644` = `rw-r--r--`（owner 读写 / group 读 / others 读）。
+
+`0o` 前缀是 **Go 1.13** 加的——和 `0x`（十六进制）、`0b`（二进制）成系列，明确告诉读者"这是八进制"。`0644` 老写法也合法但有歧义（C 的传统）。**新代码统一用 `0o644`**。
+
+### 锁与刷盘的耦合
+
+`flushLocked()` 名字里带 `Locked` 是 Go 圈惯例——**告诉调用方"我假设你已经持锁了"**：
+
+```go
+func (c *CoverCache) Set(k, v string) error {
+    c.mu.Lock()
+    defer c.mu.Unlock()
+    c.entries[k] = v
+    return c.flushLocked()      // 锁内 IO
+}
+
+func (c *CoverCache) flushLocked() error {
+    // 不要在这里加 c.mu.Lock()——会死锁
+    // 假设调用方已持有 c.mu
+    ...
+}
+```
+
+类似 stdlib 的 `unexportedXxxLocked` 命名约定（如 `sync.Map` 内部）。
+
+**取舍**：把文件 IO 包进锁里——简单，但 IO 期间其他读 / 写都得等。我们的写频率低、文件小（几十 KB），可以接受。如果将来文件大到刷盘要 100ms+，再考虑：先 lock 改 map → unlock → goroutine 异步刷盘。
+
+### `os.IsNotExist` 处理"文件不存在"
+
+启动 cache 时：
+
+```go
+data, err := os.ReadFile(path)
+if err != nil {
+    if os.IsNotExist(err) {
+        return c, nil   // 第一次跑——空 cache 是合法的
+    }
+    return nil, fmt.Errorf("read cache file %s: %w", path, err)
+}
+```
+
+`os.IsNotExist(err)` 区分"文件不存在"（正常初次启动）与"权限错 / 磁盘错 / 路径错"（致命）。**不要 `if err == os.ErrNotExist`**——`ReadFile` 返回的可能是包装过的错误（`*PathError`），直接 `==` 不工作。`os.IsNotExist` 内部用 `errors.Is` 解包，万无一失。
+
+> 同类伙伴：`os.IsExist`、`os.IsPermission`、`os.IsTimeout`。Go 1.13+ 也可以直接 `errors.Is(err, fs.ErrNotExist)`——更通用，新代码两种都见得到。
 
 ---
 

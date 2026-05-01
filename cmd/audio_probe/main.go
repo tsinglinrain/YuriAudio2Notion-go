@@ -35,7 +35,14 @@ func main() {
 	fjService := fanjiao.NewService(fjClient)
 	notionClient := notion.New(cfg)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	// 共用 server 同款 cover cache 文件——重复跑 probe 时直接命中, 不重传.
+	coverCache, err := notion.NewCoverCache(notionClient, "cover_cache.json")
+	if err != nil {
+		log.Fatalf("load cover cache: %v", err)
+	}
+
+	// ctx 60s: 单 cover 上传 + audio fetch + UpdatePage, 给足兜底.
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
 	pkg, err := fjService.FetchAudioPackage(ctx, albumID, audioID)
@@ -45,14 +52,14 @@ func main() {
 	log.Printf("fanjiao ok: audio=%q  episodes=%q tags=%q",
 		pkg.Audio.Name, pkg.Description.Singer[0], pkg.Description.Composer[0])
 
-	// 上传 cover (best-effort)
+	// 上传 cover (best-effort)——通过 cache 走 hit/upload 流程
 	var coverID string
 	if pkg.Audio.Cover != "" {
-		coverID, err = notionClient.UploadFileFromURL(ctx, pkg.Audio.Cover, pkg.Audio.Name+"_cover")
+		coverID, err = coverCache.Upload(ctx, pkg.Audio.Cover, pkg.Audio.Name+"_cover")
 		if err != nil {
 			log.Printf("upload audio cover failed: %v (continuing)", err)
 		} else {
-			log.Printf("uploaded audio cover, file_upload_id=%s", coverID)
+			log.Printf("audio cover ready, file_upload_id=%s", coverID)
 		}
 	}
 

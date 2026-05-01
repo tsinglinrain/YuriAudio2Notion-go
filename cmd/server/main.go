@@ -39,7 +39,16 @@ func main() {
 	fjClient := fanjiao.New(cfg)
 	fjService := fanjiao.NewService(fjClient)
 	notionClient := notion.New(cfg)
-	server := api.NewServer(cfg, fjService, notionClient)
+
+	// cover 上传缓存——避免每次 sync 重复传同一图片产生 Notion 孤儿 file_upload_id.
+	// 文件路径相对于 server 工作目录: 部署到 Docker 时挂载 volume 到这个文件即可持久化.
+	coverCache, err := notion.NewCoverCache(notionClient, "cover_cache.json")
+	if err != nil {
+		log.Fatalf("load cover cache: %v", err)
+	}
+	slog.Info("cover cache loaded", "entries", coverCache.Len())
+
+	server := api.NewServer(cfg, fjService, notionClient, coverCache)
 
 	addr := fmt.Sprintf("%s:%d", cfg.Host, cfg.Port)
 	srv := &http.Server{
