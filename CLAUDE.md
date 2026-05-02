@@ -75,6 +75,9 @@ All require `YURI-API-KEY` header or `api_key` query when `API_KEY` is set in en
 ├── CLAUDE.md              # this file
 ├── learning.md            # running Go learning log — append, don't rewrite
 ├── README.md
+├── Dockerfile             # multi-stage build, alpine runtime
+├── compose.yml            # docker compose service def, mounts ./data for cover cache
+├── .dockerignore
 ├── go.mod / go.sum
 ├── .env / .env.template   # .env is gitignored
 ├── cmd/
@@ -129,6 +132,18 @@ go test -cover ./...                    # coverage
 go mod tidy                             # sync go.mod after import edits
 ```
 
+### Docker
+
+```bash
+docker compose up -d --build            # build image + start container
+docker compose logs -f yuri_webhook     # follow logs
+docker compose ps                       # check container status / health
+docker compose down                     # stop + remove (volume kept)
+docker compose down -v                  # also nuke ./data (cover cache)
+```
+
+`Dockerfile` is multi-stage (golang:1.25-alpine builder → alpine runtime, ~15MB final). The binary is statically linked (`CGO_ENABLED=0`) so the runtime image needs only `ca-certificates` for HTTPS. Cover cache lives in `/app/data/cover_cache.json`, mounted to `./data` on the host — without this volume, every container restart would create new orphan `file_upload_id`s in the Notion integration. Compose reads env vars from a sibling `.env` file (same `.env` you use for `go run ./cmd/server`); set `HTTPS_PROXY=http://host.docker.internal:7890` there to route through Clash on the host.
+
 ### Running against Notion API from China
 
 `api.notion.com` is GFW-blocked (typical symptom: `wsarecv: An existing connection was forcibly closed by the remote host`, see `learning.md`). Set `HTTPS_PROXY` env var before running anything that hits Notion:
@@ -144,7 +159,6 @@ Go's `http.DefaultTransport` reads `HTTPS_PROXY` automatically — no code chang
 ## Known gaps
 
 - **Tests**: only `internal/fanjiao/description_test.go` exists. `audio_description.go` and the Notion property builders have no unit tests yet.
-- **Docker / deployment**: not yet set up. Python version has `docker compose`; Go version doesn't.
 - **Audio URL field validation**: only checks for empty `album_id` / `audio_id` query params; doesn't verify they're numeric.
 
 ## Cover image uploads

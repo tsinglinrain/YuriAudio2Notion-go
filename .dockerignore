@@ -1,0 +1,62 @@
+# 减少 build context: 越小越快, 也避免把秘钥 / 大文件意外塞进镜像.
+# 规则与 .gitignore 接近, 但更激进 —— 镜像里只要 *.go / go.mod / go.sum.
+
+# ── 敏感配置 ──
+.env
+.env.local
+.env.*.local
+
+# ── Git / IDE ──
+.git
+.gitignore
+.gitattributes
+.vscode/
+.idea/
+.claude/
+
+# ── Go 构建 / 测试产物 ──
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+*.prof
+coverage.txt
+coverage.html
+/bin/
+/dist/
+/build/
+go.work
+go.work.sum
+
+# ── 本地调试 / 缓存文件 ──
+resp.json
+*.dump.json
+cover_cache.json
+cover_cache.json.tmp
+audio_*.json
+cv.json
+
+# ── Python 参考实现 (不参与 Go 构建) ──
+YuriAudio2Notion/
+
+# ── 文档 / meta (镜像不需要) ──
+README.md
+CLAUDE.md
+learning.md
+LICENSE
+
+# ── Docker 自身 ──
+Dockerfile
+.dockerignore
+compose.yml
+docker-compose.yml
+
+# ── 操作系统 / 编辑器临时文件 ──
+*.swp
+*.swo
+*~
+Thumbs.db
+.DS_Store

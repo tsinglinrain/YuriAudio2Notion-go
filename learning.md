@@ -18,6 +18,7 @@
 - [JSON 与 struct tags](#json-与-struct-tags)
 - [文件 IO 与持久化](#文件-io-与持久化)
 - [配置与环境变量](#配置与环境变量)
+- [部署与容器化 (Docker)](#部署与容器化-docker)
 - [分层与职责](#分层与职责)
 - [日志](#日志)
 - [测试](#测试)
@@ -1646,5 +1647,199 @@ FAIL                                            # 整个 go test 命令的退出
   2. **`http.Client` 默认就读 `HTTPS_PROXY`**，所以代码层 0 改动，只需要 shell 层加环境变量——这是 Go 的好设计（符合 "12-factor app"）。
   3. **`net.OpError` / `wsarecv: forcibly closed`** 是 Go 遇到 TCP RST 的典型错误形状——国内做跨境 API 时记住它，不要误判为代码 bug。
   4. Python 版能直连是因为它之前可能已经在系统级代理里走了。Go 不会自动继承你 IDE 或 Python 的代理配置——**shell 环境是独立的**。
+
+---
+
+## 部署与容器化 (Docker)
+
+> 把 Go 服务打成镜像跑起来。重点是 Go 视角下"为什么这么写 Dockerfile"，不复述通用 Docker 概念。
+
+### Go 容器化的天然优势
+
+| | Python | Go |
+|---|---|---|
+| 部署单位 | 解释器 + venv + 源码 + C 扩展 | **单个静态二进制** |
+| Runtime 镜像基底 | `python:3.x-alpine`（~50MB+ 还得装包） | `alpine`（~7MB）/ `distroless`（~2MB）/ `scratch`（0MB） |
+| 启动时间 | uv/pip 解析依赖 + import | **直接 exec**（毫秒级） |
+| 运行依赖 | libc + 解释器 + 第三方包 | **零** |
+
+这是 Go 容器化最大的甜头：`go build` 就能产出"自带电池"的二进制，运行时镜像只是个 `ca-certificates + 一个文件` 的壳。
+
+### 多阶段构建（multi-stage build）
+
+容器化 Go 服务的"事实标准"形态——builder 阶段干编译，runtime 阶段只装产物：
+
+```dockerfile
+# ── Build stage ──
+FROM golang:1.25-alpine AS builder
+WORKDIR /src
+
+# 只 COPY 依赖文件 → 利用 layer cache: 改业务代码不会重跑 go mod download
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+
+ARG VERSION=dev
+RUN CGO_ENABLED=0 GOOS=linux \
+    go build \
+        -trimpath \
+        -ldflags="-s -w -X github.com/.../internal/api.appVersion=${VERSION}" \
+        -o /out/server ./cmd/server
+
+# ── Runtime stage ──
+FROM alpine:3.20
+RUN apk add --no-cache ca-certificates && \
+    addgroup -S app && adduser -S -G app app
+COPY --from=builder /out/server /app/server
+USER app
+EXPOSE 5050
+ENTRYPOINT ["/app/server"]
+```
+
+为什么 `--from=builder` 这一行重要——**最终镜像不含源码、不含 go 工具链、不含 go.sum**，只有那个二进制。攻击面小、镜像小、传输快。
+
+### `CGO_ENABLED=0` —— 静态编译的开关
+
+Go 默认会用 cgo 链接系统的 `net` / `os/user` / DNS 解析等的 C 实现。一旦链了 libc，**你就把镜像锁死在 glibc / musl 兼容性问题里**——`golang:1.25-bookworm`（glibc）build 出的二进制丢到 `alpine`（musl）就跑不起来。
+
+```bash
+CGO_ENABLED=0   # 关掉 cgo, 走纯 Go 实现 (netgo, osusergo)
+```
+
+代价：纯 Go DNS 解析在某些极端配置下行为略有差别；但对 HTTP 客户端服务来说，**99% 的项目都该开 CGO=0**。开了之后产物可以丢 `scratch` / `distroless` / 任何 Linux 都能跑。
+
+### `-ldflags` —— 把构建期信息焊进二进制
+
+```bash
+go build -ldflags="-s -w -X 包路径.变量名=值" ...
+```
+
+| flag | 作用 |
+|---|---|
+| `-s` | 去掉 symbol table（不影响 panic 调用栈，少量影响 pprof） |
+| `-w` | 去掉 DWARF 调试信息（不能再 `dlv` 调试这个二进制） |
+| `-X 'pkg.Var=str'` | 把 `pkg` 包里某个 `var Var string` 的值替换成 `str` |
+
+`-s -w` 一起用通常砍掉一半体积——开发版本别开，生产版本随便开。
+
+`-X` 的妙用：**注入 git 版本号 / build 时间** 到二进制里，不需要在代码里维护版本号常量：
+
+```go
+// internal/api/server.go
+const appVersion = "0.1.0"   // 缺省值, 直接 go run 时用
+```
+```bash
+# 构建时覆盖
+go build -ldflags="-X github.com/.../internal/api.appVersion=$(git describe --tags)" ./cmd/server
+# 跑起来 /health 就返回 git tag, 不用改代码
+```
+
+> 注意：`-X` 只能改**字符串类型**的 `var` 或 `const`，且必须用**全限定包路径**。
+
+### `-trimpath` —— 不让二进制泄漏构建机器目录
+
+默认 Go 二进制里 panic stack trace 会带绝对路径（`D:/Study/Go_study/YuriAudio2Notion-go/...`）。`-trimpath` 把它们替换成模块相对路径（`github.com/tsinglinrain/yuriaudio2notion-go/...`）——既保护构建机器隐私，也让两台不同机器构建出 byte-identical 的产物（reproducible build）。
+
+### `.dockerignore` —— 给 build context "瘦身"
+
+`docker build .` 会把当前目录的**全部**内容打包发给 docker daemon 当 "build context"。如果不做处理，几 GB 的 `.git` / 几百 MB 的 `YuriAudio2Notion/` Python 参考实现 / `node_modules`（如果有）都会被打包传输——慢，且容易把秘钥意外带进镜像。
+
+`.dockerignore` 语法基本同 `.gitignore`，但作用范围是 build context：
+
+```
+.git
+.env
+*.local
+YuriAudio2Notion/    # Python 参考实现, Go 镜像不需要
+cover_cache.json     # 运行时缓存, 不该烧进镜像
+README.md            # 文档, 镜像里没用
+```
+
+实测这个项目 build context 从 ~50MB 砍到 < 1MB。
+
+### Layer 缓存的"先依赖后代码"套路
+
+Dockerfile 的每一行 `RUN` / `COPY` 是一个 layer，docker build 会缓存。**只要某一层的输入没变，它和它后面没变的层都直接复用缓存**——这就要求把"变动频率低"的步骤放前面：
+
+```dockerfile
+COPY go.mod go.sum ./        # 依赖文件 (改得少)
+RUN go mod download          # 下依赖 (慢)
+
+COPY . .                     # 业务代码 (改得多)
+RUN go build ...             # 编译 (中等)
+```
+
+如果颠倒成"先 COPY . . 再 go mod download"，那每改一个 `.go` 文件都会重跑 `go mod download`——分秒级 vs 毫秒级的差距。
+
+### 非 root 用户
+
+容器里默认是 root，逃逸出去就是宿主 root。生产镜像必须切到非特权用户：
+
+```dockerfile
+RUN addgroup -S app && adduser -S -G app app   # alpine 风格
+USER app
+```
+
+`-S` = system 用户（无密码、无 home）。Go 服务不需要 home 目录，`-S` 就够。
+
+### `WORKDIR` + 持久化 volume 的小套路
+
+`internal/notion/cover_cache.go` 里 `NewCoverCache(client, "cover_cache.json")` 用的是相对路径——cache 文件落在**进程的 cwd**。Dockerfile 里把 `WORKDIR` 设到准备挂 volume 的目录，问题就解了：
+
+```dockerfile
+WORKDIR /app/data           # 进程 cwd 在这里
+COPY --from=builder /out/server /app/server
+ENTRYPOINT ["/app/server"]  # 二进制在 /app/server, 但 cwd 是 /app/data
+```
+
+```yaml
+# compose.yml
+volumes:
+  - ./data:/app/data        # 宿主 ./data ↔ 容器 /app/data
+```
+
+跑起来 `cover_cache.json` 自动落在宿主 `./data/cover_cache.json`，容器重启不丢。**比起改代码加一个 `COVER_CACHE_PATH` env 变量更省事**（Go 这边一行不改）。
+
+### `compose.yml` 里 `${VAR}` 自动从 `.env` 读
+
+`docker compose up` 默认会读取**与 `compose.yml` 同目录的 `.env` 文件**做变量插值——不需要 `--env-file` 显式指。这意味着：
+
+- 本地 `go run ./cmd/server` 用的那份 `.env`（`godotenv` 读取的）
+- 和 `docker compose up -d` 用的环境变量
+
+**是同一份文件**，无需二次维护。但要注意：`.env` 是**给 compose 做插值**的，不会自动注入到容器里——容器里的环境变量必须在 `environment:` 块里显式列出，用 `${VAR}` 语法引用：
+
+```yaml
+environment:
+  NOTION_TOKEN: ${NOTION_TOKEN}    # ← 从 .env 读取并传进容器
+  API_KEY: ${API_KEY:-}            # ← :- 提供 fallback (.env 没设时为空字符串)
+```
+
+### `HEALTHCHECK` —— 让 docker 知道容器"活着但没坏"
+
+```dockerfile
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+    CMD wget -q -O- http://localhost:5050/health > /dev/null || exit 1
+```
+
+- `--start-period`：启动后这段时间内失败不计入"unhealthy"——给 Go 服务起 listener 留时间
+- 用 busybox 的 `wget`（alpine 自带）而不是 `curl`（要 `apk add`）——能省一层依赖就省
+- `/health` 端点本身是我们写的，handler 在 `internal/api/server.go:handleHealth`
+
+`docker compose ps` 会显示 `healthy` / `unhealthy`；orchestrator (k8s/swarm) 也会用这个判断要不要重启。
+
+### 学到的规则
+
+1. **Go 容器化默认开 `CGO_ENABLED=0`**——产物零依赖，runtime 选 alpine / distroless 都行。
+2. **多阶段构建 + `--from=builder` COPY 二进制**——最终镜像不含源码和工具链。
+3. **Dockerfile 把"变动频率低"的步骤放前面**（`go.mod` 比 `*.go` 改得少）——layer cache 命中率最大化。
+4. **`-ldflags -X` 注入版本号**比在代码里维护常量更好——构建期信息别污染源码。
+5. **`-trimpath` 默认开**——既保护构建机器隐私，又便于复现构建。
+6. **`.dockerignore` 不是 nice-to-have**——没它，build context 会带上 `.git` / 参考实现 / 缓存等几百 MB 无关内容。
+7. **`compose.yml` 用 `${VAR}` 插值，复用本地 `.env`**——一份配置走两个环境。
+8. **持久化数据走 volume，不烧进镜像**——`cover_cache.json` 这类运行时状态绝不能提交到镜像层。
+9. **生产镜像必须 USER 非 root**——`adduser -S` 一行的事。
+10. **HEALTHCHECK 用 alpine 自带的 busybox `wget`**——少一个 `apk add curl`。
 
 ---
