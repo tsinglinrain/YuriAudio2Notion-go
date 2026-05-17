@@ -5,6 +5,7 @@
 .env
 .env.local
 .env.*.local
+.env.template  # 仅参考用, 镜像不需要
 
 # ── Git / IDE ──
 .git

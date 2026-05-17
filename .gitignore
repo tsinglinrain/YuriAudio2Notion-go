@@ -36,6 +36,9 @@ go.work.sum
 # probe 输出、手抓的响应样本等——包含真实数据可能敏感
 resp.json
 *.dump.json
+# probe 抓的 fanjiao 样本（audio_<专辑名>_<id>.json / cv.json 等）
+audio_*.json
+cv.json
 
 # cover 上传缓存（url → file_upload_id），运行时生成，含部署/工作区独有内容
 cover_cache.json
