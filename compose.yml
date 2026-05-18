@@ -32,9 +32,9 @@ services:
       API_KEY: ${API_KEY:-}
       # 国内必填: api.notion.com 被 GFW 干扰. 容器内访问宿主机用 host.docker.internal.
       # 把 .env 里的 HTTPS_PROXY=http://127.0.0.1:7890 翻译成这个值即可.
-      HTTPS_PROXY: ${HTTPS_PROXY:-}
-      HTTP_PROXY: ${HTTP_PROXY:-}
-      NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1}
+      # HTTPS_PROXY: ${HTTPS_PROXY:-}
+      # HTTP_PROXY: ${HTTP_PROXY:-}
+      # NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1}
     volumes:
       # cover_cache.json 持久化: 容器重启不会丢已上传的 file_upload_id 映射,
       # 否则每次重启都会给 Notion 留一堆"孤儿" file_upload (integration 删不掉).

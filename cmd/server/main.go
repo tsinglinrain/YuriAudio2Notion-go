@@ -55,7 +55,7 @@ func main() {
 		Addr:         addr,
 		Handler:      server.Handler(),
 		ReadTimeout:  15 * time.Second, // 包括读 body（Notion payload 可能不小）
-		WriteTimeout: 60 * time.Second, // handler 要调 Fanjiao + Notion，给足时间
+		WriteTimeout: 2 * time.Minute,  // handler 要调 Fanjiao + Notion，给足时间
 		IdleTimeout:  60 * time.Second,
 	}
 

@@ -1843,3 +1843,110 @@ HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
 10. **HEALTHCHECK 用 alpine 自带的 busybox `wget`**——少一个 `apk add curl`。
 
 ---
+
+### Docker 在 WSL 里凭据 helper `exec format error`（2026-05-18）
+
+- **场景**：WSL Ubuntu 里第一次跑 `docker compose build`。
+- **报错**：
+  ```
+  failed to solve: error getting credentials -
+    err: fork/exec /usr/bin/docker-credential-desktop.exe:
+    exec format error, out: ``
+  ```
+- **原因**：
+  - `~/.docker/config.json` 里写着 `"credsStore": "desktop.exe"`——Docker Desktop 在 Windows 上初始化时写的, 同步到 WSL 后 `.exe` 后缀没改。
+  - docker 客户端**发请求前固定查 credential helper**, 取 `credsStore` 值前缀拼 `docker-credential-`, 得到要执行的二进制名 `docker-credential-desktop.exe`。
+  - **`.exe` = Windows PE 格式, Linux `execve` 拒绝执行 → `exec format error`**——这个错误码不是 "文件不存在", 而是 "文件在但不是当前 OS 的可执行格式"。
+- **解决**：清空 `config.json`（你只拉公开 image, 不需要凭据）：
+  ```bash
+  echo '{}' > ~/.docker/config.json
+  docker compose build
+  ```
+  Docker Desktop 的 "WSL Integration" 切上去**修不了这个**——它换了 daemon, 但 `~/.docker/config.json` 是 CLI 配置, 没被改。
+- **学到的规则**：
+  1. **`exec format error` 是 OS 级错误**, 见到第一反应"这二进制是不是给错操作系统的"。
+  2. **Docker Desktop 跨 OS 边界共享 `config.json` 时, 路径 / 扩展名不会被翻译**——同步配置时小心。
+  3. **公开 image 也会先查 credential helper**——helper 挂了, 连 `docker pull alpine` 都会炸。最小可用 `config.json` 就是 `{}`。
+
+---
+
+### 容器里 `127.0.0.1` 不是宿主机 `127.0.0.1`（2026-05-18）
+
+- **场景**：docker 起来后跑 `curl /webhook-data-source`, 服务端日志显示连 Fanjiao / Notion 失败。
+- **报错**：
+  ```
+  level=ERROR msg="fetch fanjiao"
+    err="...: proxyconnect tcp: dial tcp 127.0.0.1:10809: connect: connection refused"
+  ```
+- **原因**：
+  - 宿主 (WSL) 上 `HTTPS_PROXY=http://127.0.0.1:10809` 能用——WSL2 的 localhostForwarding 把 WSL `127.0.0.1` 桥到 Windows `127.0.0.1` (Clash 在那监听)。
+  - 容器里 `127.0.0.1` 是**容器自己的 loopback**, 10809 端口没东西 → refused。
+  - 容器和宿主是**两个 network namespace**, loopback 各自独立。
+- **解决**：把 proxy 地址翻译成 `host.docker.internal`：
+  - `compose.yml` 加 `extra_hosts: - "host.docker.internal:host-gateway"` (Linux 原生 docker 需要; Mac/Win Docker Desktop 自动有)
+  - proxy 地址改 `http://host.docker.internal:10809`
+  - **Clash 那侧要开"允许 LAN 连接"**——默认只接受来自 `127.0.0.1` 的请求, 来自容器 IP 的会被拒。
+- **学到的规则**：
+  1. **容器 network namespace 独立**——`localhost` / `127.0.0.1` 永远指容器自己, 跟宿主无关。
+  2. **`host.docker.internal`** 是 Docker 提供的"宿主机"统一别名, 跨 OS 一致 (Linux 原生 docker 用 `extra_hosts: host-gateway` 申明)。
+  3. **服务的"绑定地址" vs "可达性"是两件事**——Clash 绑 `127.0.0.1:10809` 表示**只接受本机请求**, 端口暴露给容器看到也拒。Allow LAN 改成 `0.0.0.0` 才能被容器调到。
+
+---
+
+### `.bashrc` 里的 `HTTPS_PROXY` 漏进了 compose（2026-05-18）
+
+- **场景**：`.env` 里没设 `HTTPS_PROXY`, 但 `docker compose config` 看到容器拿到了 `http://127.0.0.1:10809`。
+- **诊断神器**：
+  ```bash
+  docker compose config | grep -iE 'proxy'
+  # 会输出最终插值后的 yaml, 一眼看清谁污染了 env
+  ```
+- **原因**：`compose.yml` 写 `${HTTPS_PROXY:-}`——这个插值的查找顺序是：
+  ```
+  shell 环境变量  >  .env 文件  >  fallback (:- 后面那块)
+  ```
+  `.bashrc` 里 `export HTTPS_PROXY=...` 让 shell env 有这变量, compose **先**捡到, 直接用了, **`.env` 都没机会被读**。
+- **解决**：两种思路
+  - **干净法**：换成 shell 不会污染的变量名, e.g. `${DOCKER_HTTPS_PROXY:-http://host.docker.internal:10809}`——`.bashrc` 没有 `DOCKER_HTTPS_PROXY`, 永远走 fallback (或显式从 `.env` 取)。
+  - **直接覆盖**：`compose.yml` 不走插值, 硬写 `HTTPS_PROXY: http://host.docker.internal:10809`。
+- **学到的规则**：
+  1. **`docker compose config`** 是排查 compose env 的神器——看 `compose.yml` 源码看不出, 必须看插值后的最终 yaml。
+  2. **shell env 优先级最高**——用户 dotfile 会"穿透" `.env` 流进容器。想隔离, 要么换变量名, 要么硬编码。
+  3. **`${VAR:-default}` 是 fallback, 不是 override**——只在 VAR unset 或空时启用; 想强制覆盖必须不走插值。
+
+---
+
+### Go 的 3 层 HTTP timeout——server WriteTimeout 关连接但不停 handler（2026-05-18）
+
+- **场景**：Notion `/file_uploads` 并发 POST 偶发失败, 客户端报 `Server disconnected without sending a response`, 服务端却继续把数据写进了 Notion。
+- **报错**：
+  - 客户端 (Python httpx): `httpx.RemoteProtocolError: Server disconnected without sending a response.`
+  - 服务端日志: `level=WARN msg="upload album cover failed" err="...: context deadline exceeded (Client.Timeout exceeded while awaiting headers)"`
+- **原因**——Go HTTP 有 **3 个独立的 timeout**, 任一触发都会断:
+
+  | 层 | 字段 | 触发后的行为 |
+  |---|---|---|
+  | **server 层** | `http.Server.WriteTimeout` | 关 TCP 连接, **但不取消 handler goroutine**——handler 继续跑, 副作用照样产生 |
+  | **client 层** | `http.Client.Timeout` | 整次请求 (DNS + 连接 + TLS + 写 + 读 header + 读 body) 的墙钟上限, 超时 client 主动断 |
+  | **应用层** | `context.WithTimeout` | 通过 `http.NewRequestWithContext` 传给 client, 触发后 `client.Do` 返回 `context.DeadlineExceeded` |
+
+- **这次实际发生**：
+  1. handler 并发上传 3 个 cover, 每个调 `notionClient.UploadFileFromURL`
+  2. `internal/notion/client.go` 里 `http.Client{Timeout: 15 * time.Second}` 太紧——并发 + 跨太平洋 RTT 抖动, 2 个 POST 接近 15s 被 client 自己掐断 → 日志 `Client.Timeout exceeded while awaiting headers`
+  3. 同时 `cmd/server/main.go` 的 `Server.WriteTimeout: 60 * time.Second` 也踩——3 cover + 轮询 + Notion PATCH 偶尔超 60s, server 关连接
+  4. Python 客户端 timeout=120s, 但 server 在 60s 已经 hung up → **响应再也送不出去** → 报 `Server disconnected`
+  5. **但 handler 仍在跑**——partial 数据已经写到 Notion → 看起来"部分 cover 同步成功了"
+- **解决**：每层都给宽
+  ```go
+  // cmd/server/main.go
+  WriteTimeout: 2 * time.Minute,                // 覆盖最坏并发 cover 上传 + 轮询
+  // internal/notion/client.go
+  httpClient: &http.Client{Timeout: 60 * time.Second},  // 单次请求宽松上限
+  ```
+- **学到的规则**：
+  1. **Go HTTP timeout 不是一层**——server / client / ctx 各管各的, 任一掐就断。Debug 必须分别问"是谁先掐的"。
+  2. **`Server.WriteTimeout` 不取消 handler goroutine**——只关 TCP. handler 仍跑完, 副作用 (写下游 API) 仍产生。想真"截停业务"必须 handler 内主动用 `r.Context()` + `context.WithTimeout`, 并把 ctx 透到每个下游调用。
+  3. **error message 把责任方写得很明确**——`Client.Timeout exceeded while awaiting headers` 一眼看出是 `http.Client.Timeout` (不是 ctx, 不是 server)。仔细读 error 形状能省一半排查时间。
+  4. **文件 / 图片上传链路 timeout 必须给宽**——下游 (Notion) 内部要处理图片, 单次 POST 时间方差大。"给宽" 不是懒, 是正确的工程化选择。
+
+---
