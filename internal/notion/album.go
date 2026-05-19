@@ -42,7 +42,7 @@ func BuildAlbumProperties(pkg *fanjiao.AlbumPackage, covers AlbumCoverIDs) Prope
 		string(notionfields.AlbumEpisodeCount):          Number(float64(desc.EpisodeCount)),
 		string(notionfields.AlbumAuthor):                Select(album.AuthorName),
 		string(notionfields.AlbumUpName):                Select(album.UpName),
-		string(notionfields.AlbumUpdateFreq):            MultiSelect([]string{album.UpdateFrequency}),
+		string(notionfields.AlbumUpdateFreq):            MultiSelect(pkg.UpdateFrequency),
 		string(notionfields.AlbumTags):                  MultiSelect(desc.Tags),
 		string(notionfields.AlbumMainCV):                MultiSelect(mainCVs),
 		string(notionfields.AlbumMainCVRole):            MultiSelect(mainRoles),

@@ -11,9 +11,10 @@ import (
 
 // AlbumPackage 是 FanjiaoService 聚合后的专辑数据包。
 type AlbumPackage struct {
-	Album       *Album
-	CVs         []CV
-	Description Description
+	Album           *Album
+	CVs             []CV
+	Description     Description
+	UpdateFrequency []string // Album.UpdateFrequency 经 FormatUpdateFrequency 格式化后的结果
 }
 
 // AudioPackage 是 FanjiaoService 聚合后的单集音频数据包。
@@ -67,9 +68,10 @@ func (s *Service) FetchAlbumPackage(ctx context.Context, albumID string) (*Album
 	}
 
 	return &AlbumPackage{
-		Album:       album,
-		CVs:         cvs,
-		Description: ParseDescription(album.Description),
+		Album:           album,
+		CVs:             cvs,
+		Description:     ParseDescription(album.Description),
+		UpdateFrequency: FormatUpdateFrequency(album.UpdateFrequency),
 	}, nil
 }
 
