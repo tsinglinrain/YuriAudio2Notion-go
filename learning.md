@@ -1121,7 +1121,7 @@ srv.ListenAndServe()
 #### 完整调用链（从 TCP 连接到业务 handler）
 
 ```
-① TCP 客户端发 POST /webhook-data-source
+① TCP 客户端发 POST /webhook-album
     │
     ↓  （net/http 内部）
 ② net/http 里 (conn).serve(ctx) 循环：

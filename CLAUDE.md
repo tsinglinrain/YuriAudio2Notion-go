@@ -51,11 +51,11 @@ All require `YURI-API-KEY` header or `api_key` query when `API_KEY` is set in en
 |---|---|---|---|
 | `/` | GET | — | Hello string |
 | `/health` | GET | — | Status + version + uptime + env |
-| `/webhook-data-source` | POST | `FanjiaoAlbumID` (number) | Full album sync |
-| `/webhook-data-source-update` | POST | `FanjiaoAlbumID`, `Update_selection` (multi_select) | Partial album sync |
-| `/webhook-data-source-debug` | POST | full payload | Log + echo (for inspecting Notion's payload shape) |
-| `/webhook-song` | POST | `Audio_URL` (url; parsed for `album_id` / `audio_id` query params) | Full audio sync |
-| `/webhook-song-update` | POST | `Audio_URL`, `UpdateAudioSelection` | Partial audio sync |
+| `/webhook-album` | POST | `FanjiaoAlbumID` (number) | Full album sync |
+| `/webhook-album-update` | POST | `FanjiaoAlbumID`, `Update_selection` (multi_select) | Partial album sync |
+| `/webhook-debug` | POST | full payload | Log + echo (for inspecting Notion's payload shape; not album-specific) |
+| `/webhook-audio` | POST | `Audio_URL` (url; parsed for `album_id` / `audio_id` query params) | Full audio sync |
+| `/webhook-audio-update` | POST | `Audio_URL`, `UpdateAudioSelection` | Partial audio sync |
 
 **Intentionally not implemented** (Python had them, deemed over-engineered, removed from scope):
 - `/webhook-page` — read URL from header
@@ -67,6 +67,8 @@ All require `YURI-API-KEY` header or `api_key` query when `API_KEY` is set in en
 - **Env-var names** exactly as in `.env.template`: `FANJIAO_SALT`, `FANJIAO_BASE_URL`, `FANJIAO_CV_BASE_URL`, `FANJIAO_AUDIO_BASE_URL`, `NOTION_TOKEN`, `NOTION_DATA_SOURCE_ID`, `API_KEY`, `ENV`, `PORT`.
 - **Notion field names** exactly as the live Notion database (`internal/notionfields/album.go` + `audio.go`).
 - **Description parsing rules** mirror `app/core/description_parser.py` and `description_audio_parser.py`.
+
+**Diverged on purpose**: webhook 路由从 Python 的 `/webhook-data-source*` / `/webhook-song*` / `/webhook-data-source-debug` 改名为 `/webhook-album*` / `/webhook-audio*` / `/webhook-debug`——Python 借了 Notion UI 的 "data source" 术语,实际语义是同步 album;"song" 又跟 Go 侧 `fanjiao.Audio` 类型不一致;debug 端点是通用 payload echo,跟 album 也没关系。Notion 按钮里配的 URL 也要同步更新一次。
 
 ## Repository layout
 

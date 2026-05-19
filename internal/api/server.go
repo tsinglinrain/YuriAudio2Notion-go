@@ -54,16 +54,16 @@ func (s *Server) Handler() http.Handler {
 
 	// 鉴权 webhook——用 chain 把多个中间件叠起来
 	authOnly := chain(VerifyAPIKey(s.cfg.APIKey))
-	mux.Handle("POST /webhook-data-source",
-		authOnly(http.HandlerFunc(s.handleWebhookDataSource)))
-	mux.Handle("POST /webhook-data-source-update",
-		authOnly(http.HandlerFunc(s.handleWebhookDataSourceUpdate)))
-	mux.Handle("POST /webhook-data-source-debug",
-		authOnly(http.HandlerFunc(s.handleWebhookDataSourceDebug)))
-	mux.Handle("POST /webhook-song",
-		authOnly(http.HandlerFunc(s.handleWebhookSong)))
-	mux.Handle("POST /webhook-song-update",
-		authOnly(http.HandlerFunc(s.handleWebhookSongUpdate)))
+	mux.Handle("POST /webhook-album",
+		authOnly(http.HandlerFunc(s.handleAlbum)))
+	mux.Handle("POST /webhook-album-update",
+		authOnly(http.HandlerFunc(s.handleAlbumUpdate)))
+	mux.Handle("POST /webhook-debug",
+		authOnly(http.HandlerFunc(s.handleDebug)))
+	mux.Handle("POST /webhook-audio",
+		authOnly(http.HandlerFunc(s.handleAudio)))
+	mux.Handle("POST /webhook-audio-update",
+		authOnly(http.HandlerFunc(s.handleAudioUpdate)))
 	// 最外层包一条访问日志中间件——所有路径都记
 	return LogRequests()(mux)
 }
@@ -93,12 +93,12 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleWebhookDataSource 对应 Python 版 /webhook-data-source。
+// handleAlbum 处理 /webhook-album: 专辑全量同步。
 // 流程：
 //  1. 解析 Notion payload 拿到 pageID + fanjiao album_id
 //  2. 调用 fanjiao service 并发拉 Album + CV + 跑 description 解析
 //  3. 映射成 Notion properties，PATCH 回 Notion 页面
-func (s *Server) handleWebhookDataSource(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleAlbum(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
 	payload, ok := decodeWebhookPayload(w, r)
@@ -111,7 +111,7 @@ func (s *Server) handleWebhookDataSource(w http.ResponseWriter, r *http.Request)
 	}
 	pageID := payload.Data.ID
 
-	slog.InfoContext(ctx, "webhook-data-source accepted",
+	slog.InfoContext(ctx, "webhook-album accepted",
 		"page_id", pageID, "album_id", albumID)
 
 	// 1. 拉 fanjiao
@@ -129,7 +129,7 @@ func (s *Server) handleWebhookDataSource(w http.ResponseWriter, r *http.Request)
 
 	// 3. 映射 + 4. 写 Notion
 	props := notion.BuildAlbumProperties(pkg, covers)
-	if err := s.notion.UpdatePage(ctx, pageID, props); err != nil {
+	if err := s.notion.UpdatePage(ctx, pageID, props, "🎧"); err != nil {
 		slog.ErrorContext(ctx, "update notion", "err", err)
 		writeJSON(w, http.StatusBadGateway, map[string]string{
 			"status": "error", "message": "failed to update notion page",
@@ -144,10 +144,10 @@ func (s *Server) handleWebhookDataSource(w http.ResponseWriter, r *http.Request)
 	})
 }
 
-// handleWebhookDataSourceUpdate 对应 Python 版 /webhook-data-source-update。
-// 与 /webhook-data-source 的唯一区别：只更新 payload 里 Update_selection 勾选的那些字段。
+// handleAlbumUpdate 处理 /webhook-album-update: 专辑部分字段同步。
+// 与 /webhook-album 的唯一区别：只更新 payload 里 Update_selection 勾选的那些字段。
 // 适用场景：专辑数据已经存在，只想刷新某几个字段（例如只刷新"播放"和"Tags"）。
-func (s *Server) handleWebhookDataSourceUpdate(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleAlbumUpdate(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
 	payload, ok := decodeWebhookPayload(w, r)
@@ -170,7 +170,7 @@ func (s *Server) handleWebhookDataSourceUpdate(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	slog.InfoContext(ctx, "webhook-data-source-update accepted",
+	slog.InfoContext(ctx, "webhook-album-update accepted",
 		"page_id", pageID, "album_id", albumID, "fields", selectedNames)
 
 	// 拉 Fanjiao 数据（即使只更新一部分字段，还是要拉完整的，因为某些字段依赖其他字段的派生）
@@ -204,7 +204,7 @@ func (s *Server) handleWebhookDataSourceUpdate(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	if err := s.notion.UpdatePage(ctx, pageID, partial); err != nil {
+	if err := s.notion.UpdatePage(ctx, pageID, partial, "🎧"); err != nil {
 		slog.ErrorContext(ctx, "update notion", "err", err)
 		writeJSON(w, http.StatusBadGateway, map[string]string{
 			"status": "error", "message": "failed to update notion page",
@@ -220,11 +220,11 @@ func (s *Server) handleWebhookDataSourceUpdate(w http.ResponseWriter, r *http.Re
 	})
 }
 
-// handleWebhookDataSourceDebug 对应 Python 版 /webhook-data-source-debug。
-// 调试端点：把 Notion 发来的 payload **原样打进服务日志 + echo 回去**——
+// handleDebug 处理 /webhook-debug: 调试端点。
+// 把 Notion 发来的 payload **原样打进服务日志 + echo 回去**——
 // 不做任何业务处理，专门用来摸清 Notion webhook 的真实字段形状
 // （比如调查某个新属性 Notion 发过来长什么样）。
-func (s *Server) handleWebhookDataSourceDebug(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleDebug(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
 	// 不 decode 到 DataSourceWebhook——debug 的意义就是看"所有字段"，
@@ -241,19 +241,19 @@ func (s *Server) handleWebhookDataSourceDebug(w http.ResponseWriter, r *http.Req
 	slog.InfoContext(ctx, "debug payload received", "payload", payload)
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":            "success",
-		"message":           "debug payload received",
-		"dataSourceWebhook": payload,
+		"status":  "success",
+		"message": "debug payload received",
+		"payload": payload,
 	})
 
 }
 
-// handleWebhookSong 对应 Python 版 /webhook-song。
+// handleAudio 处理 /webhook-audio: 单集音频全量同步。
 // 流程：
 //  1. 解析 Notion payload 拿到 pageID + fanjiao album_id
 //  2. 调用 fanjiao service 并发拉 Audio
 //  3. 映射成 Notion properties，PATCH 回 Notion 页面
-func (s *Server) handleWebhookSong(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleAudio(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
 	payload, ok := decodeWebhookPayload(w, r)
@@ -266,7 +266,7 @@ func (s *Server) handleWebhookSong(w http.ResponseWriter, r *http.Request) {
 	}
 	pageID := payload.Data.ID
 
-	slog.InfoContext(ctx, "webhook-song accepted",
+	slog.InfoContext(ctx, "webhook-audio accepted",
 		"page_id", pageID, "album_id", albumID, "audio_id", audioID)
 
 	// 1. 拉饭角
@@ -284,7 +284,7 @@ func (s *Server) handleWebhookSong(w http.ResponseWriter, r *http.Request) {
 
 	// 3. 映射 + 4. 写 Notion
 	props := notion.BuildAudioProperties(pkg, coverID)
-	if err := s.notion.UpdatePage(ctx, pageID, props); err != nil {
+	if err := s.notion.UpdatePage(ctx, pageID, props, "🎵"); err != nil {
 		slog.ErrorContext(ctx, "update notion", "err", err)
 		writeJSON(w, http.StatusBadGateway, map[string]string{
 			"status": "error", "message": "failed to update notion page",
@@ -299,10 +299,10 @@ func (s *Server) handleWebhookSong(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleWebhookSongUpdate 对应 Python 版 /webhook-song-update。
-// 与 /webhook-song 的唯一区别：只更新 payload 里 UpdateAudioSelection 勾选的那些字段。
+// handleAudioUpdate 处理 /webhook-audio-update: 单集音频部分字段同步。
+// 与 /webhook-audio 的唯一区别：只更新 payload 里 UpdateAudioSelection 勾选的那些字段。
 // 适用场景：歌曲数据已经存在，只想刷新某几个字段（例如只刷新"播放"和"演唱"）。
-func (s *Server) handleWebhookSongUpdate(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleAudioUpdate(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
 	payload, ok := decodeWebhookPayload(w, r)
@@ -326,7 +326,7 @@ func (s *Server) handleWebhookSongUpdate(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	slog.InfoContext(ctx, "webhook-song-update accepted",
+	slog.InfoContext(ctx, "webhook-audio-update accepted",
 		"page_id", pageID, "album_id", albumID, "audio_id", audioID)
 
 	// 1. 拉 Fanjiao 数据（即使只更新一部分字段，还是要拉完整的，因为某些字段依赖其他字段的派生）
@@ -361,7 +361,7 @@ func (s *Server) handleWebhookSongUpdate(w http.ResponseWriter, r *http.Request)
 	}
 
 	// 3. 写 Notion
-	if err := s.notion.UpdatePage(ctx, pageID, partial); err != nil {
+	if err := s.notion.UpdatePage(ctx, pageID, partial, "🎵"); err != nil {
 		slog.ErrorContext(ctx, "update notion", "err", err)
 		writeJSON(w, http.StatusBadGateway, map[string]string{
 			"status": "error", "message": "failed to update notion page",
