@@ -1600,6 +1600,95 @@ FAIL                                            # 整个 go test 命令的退出
 - **`t.Cleanup(func(){...})`**：注册结束时执行的清理函数，替代 teardown。`t.TempDir()` 自动配合 cleanup 删临时目录。
 - **`func TestMain(m *testing.M)`**：整个包级别的 setup/teardown——少用。
 
+### `t.Helper()` + fixture 函数（2026-05-18）
+
+测试里抽公共"创建对象 / 准备目录"的代码到 helper 函数时，**一定加 `t.Helper()`**。它告诉 `testing` 包"我是辅助函数，失败请报告调用方的行号，不要报告我内部的行号"——少这一行，`t.Fatalf` 的错误指向 helper 里某一行，根本看不出是哪个测试用例的问题。
+
+```go
+func newTestCache(t *testing.T) (*CoverCache, string) {
+    t.Helper()                              // ← 关键
+    dir := t.TempDir()                      // testing 自动 cleanup
+    path := filepath.Join(dir, "cover_cache.json")
+    c, err := NewCoverCache(nil, path)      // client=nil 安全, 因为不调 Upload
+    if err != nil {
+        t.Fatalf("NewCoverCache: %v", err)  // 失败行号现在指向调用方 (TestX), 不是 helper 内部
+    }
+    return c, path
+}
+
+func TestSet_Get_Delete(t *testing.T) {
+    c, _ := newTestCache(t)
+    // ... 真正的断言 ...
+}
+```
+
+对比 Python：`pytest fixture` 自动管 setup/teardown + 隐式注入；Go 是**显式调用** + `t.Helper()` 打标。冗余但透明——一眼能看出依赖关系。
+
+### 文件 IO 测试: `t.TempDir()` + 读回磁盘验证（2026-05-18）
+
+测涉及文件 IO 的代码（atomic write、缓存持久化等），套路三步：
+
+1. **`t.TempDir()` 拿一个隔离目录**——每个测试独占，结束自动删，永远不污染 repo。
+2. **跑被测代码**让它写文件。
+3. **`os.ReadFile + json.Unmarshal` 读回来**，断言内容符合预期。
+
+```go
+func TestSet_PersistsAtomically(t *testing.T) {
+    c, path := newTestCache(t)
+    if err := c.Set("https://x.com/img?w=300", "upload-abc"); err != nil {
+        t.Fatalf("Set: %v", err)
+    }
+
+    // 1) 磁盘上确实是合法 JSON
+    data, _ := os.ReadFile(path)
+    var got map[string]string
+    if err := json.Unmarshal(data, &got); err != nil {
+        t.Fatalf("disk content not valid JSON: %v", err)
+    }
+    if !reflect.DeepEqual(got, map[string]string{"https://x.com/img?w=300": "upload-abc"}) {
+        t.Errorf("disk content mismatch: %#v", got)
+    }
+
+    // 2) .tmp 文件应该被 rename 清理掉, 不该残留
+    if _, err := os.Stat(path + ".tmp"); !os.IsNotExist(err) {
+        t.Errorf(".tmp 残留")
+    }
+}
+```
+
+**为什么不直接调 `c.Get(...)` 验证而要读磁盘**：`Get` 走的是内存 map, 测不到刷盘逻辑。读磁盘才是验证"持久化真的发生了"。
+
+### 不需要 mock：构造时用 `nil` 满足依赖（2026-05-18）
+
+`CoverCache` 持有 `*Client` 用来调远程 API（仅 `Upload` 方法用）。`Get/Set/Delete/Len` 不解引用 client——所以**单测构造时直接传 `nil`** 就行，不必伪造 Client。
+
+```go
+c, _ := NewCoverCache(nil, path)   // OK, 测试不走 Upload 路径
+c.Set("k", "v")                     // 安全, Set 内部不碰 client
+```
+
+Go 没有 Python 那种 `MagicMock()` 自动替身——但**如果某个依赖只在一部分路径用到，构造时塞 nil + 测试只覆盖不需要它的路径**就够了。要测真正用 client 的路径（如 `Upload`），下一步用 `httptest.NewServer` 起本地 fake HTTP server，把 `Client.httpClient` 指向它。
+
+### 白盒测试：直接调 unexported 函数（2026-05-18）
+
+测试文件在**同 package** (`package fanjiao` 而不是 `package fanjiao_test`) 时，可以直接调小写开头的私有函数：
+
+```go
+// internal/fanjiao/audio_description.go
+func parseNames(s string) []string { ... }   // 小写 = unexported
+
+// internal/fanjiao/audio_description_test.go
+package fanjiao   // ← 同 package, 注意
+
+func TestParseNames(t *testing.T) {
+    got := parseNames("甲、乙")   // 直接调, 不走 import
+}
+```
+
+这是 Go 测试**比 Python 更省事**的地方——Python 测私有 `_foo` 要么靠"约定不算私有"，要么用 `from module import _foo` 强拽。Go 同包内可见即可，零成本。
+
+**什么时候用 `package xxx_test` 黑盒模式**：写"使用方代码"的测试（验证导出 API 的 UX）、避免循环依赖、example 文档测试。绝大多数单测用白盒（同包）就好。
+
 ---
 
 ## 踩坑与报错
