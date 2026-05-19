@@ -27,7 +27,7 @@ type Client struct {
 // New 从 Config 构造 Client。
 func New(cfg *config.Config) *Client {
 	return &Client{
-		httpClient:   &http.Client{Timeout: 15 * time.Second},
+		httpClient:   &http.Client{Timeout: 60 * time.Second},
 		token:        cfg.NotionToken,
 		dataSourceID: cfg.NotionDataSourceID,
 	}

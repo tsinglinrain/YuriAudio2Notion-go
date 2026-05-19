@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"golang.org/x/sync/errgroup"
 )
@@ -15,6 +16,8 @@ type AlbumPackage struct {
 	CVs             []CV
 	Description     Description
 	UpdateFrequency []string // Album.UpdateFrequency 经 FormatUpdateFrequency 格式化后的结果
+	Source          string   // "改编"/"原创"——Description.Additional 是否含"原著"决定
+	Commercial      string   // "商剧"/"非商"——Album.Price > 0 决定
 }
 
 // AudioPackage 是 FanjiaoService 聚合后的单集音频数据包。
@@ -67,11 +70,24 @@ func (s *Service) FetchAlbumPackage(ctx context.Context, albumID string) (*Album
 		return nil, err
 	}
 
+	desc := ParseDescription(album.Description)
+
+	source := "原创"
+	if strings.Contains(desc.Additional, "原著") {
+		source = "改编"
+	}
+	commercial := "非商"
+	if album.Price > 0 {
+		commercial = "商剧"
+	}
+
 	return &AlbumPackage{
 		Album:           album,
 		CVs:             cvs,
-		Description:     ParseDescription(album.Description),
+		Description:     desc,
 		UpdateFrequency: FormatUpdateFrequency(album.UpdateFrequency),
+		Source:          source,
+		Commercial:      commercial,
 	}, nil
 }
 
