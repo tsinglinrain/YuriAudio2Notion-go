@@ -64,7 +64,7 @@ func main() {
 	}
 
 	props := notion.BuildAudioProperties(pkg, coverID)
-	if err := notionClient.UpdatePage(ctx, pageID, props); err != nil {
+	if err := notionClient.UpdatePage(ctx, pageID, props, "🎵"); err != nil {
 		log.Fatalf("update notion: %v", err)
 	}
 	log.Printf("notion ok: synced %d properties to page %s", len(props), pageID)

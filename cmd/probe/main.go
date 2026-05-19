@@ -39,7 +39,7 @@ func main() {
 		string(notionfields.AlbumTags): notion.MultiSelect([]string{"probe-test", "go-rewrite"}),
 	}
 
-	if err := client.UpdatePage(ctx, pageID, props); err != nil {
+	if err := client.UpdatePage(ctx, pageID, props, "🎧"); err != nil {
 		log.Fatalf("update page: %v", err)
 	}
 	log.Printf("ok: set 播放=%.0f and Tags=[probe-test, go-rewrite] for page %s", now, pageID)

@@ -37,9 +37,16 @@ func New(cfg *config.Config) *Client {
 // value 是 property.go 里构造器返回的那种 map。
 type Properties map[string]any
 
-// UpdatePage 更新现有页面的 properties。
-func (c *Client) UpdatePage(ctx context.Context, pageID string, props Properties) error {
-	body := map[string]any{"properties": props}
+// UpdatePage 更新现有页面的 properties + icon。emoji 空则用默认 🎧。
+// icon 每次同步都重写——保持 Notion 库视觉一致, 不被偶发的手动改图标污染。
+func (c *Client) UpdatePage(ctx context.Context, pageID string, props Properties, emoji string) error {
+	if emoji == "" {
+		emoji = "🎧"
+	}
+	body := map[string]any{
+		"icon":       map[string]any{"type": "emoji", "emoji": emoji},
+		"properties": props,
+	}
 	return c.do(ctx, http.MethodPatch, "/pages/"+pageID, body, nil)
 }
 

@@ -81,7 +81,7 @@ func main() {
 	wg.Wait()
 
 	props := notion.BuildAlbumProperties(pkg, covers)
-	if err := notionClient.UpdatePage(ctx, pageID, props); err != nil {
+	if err := notionClient.UpdatePage(ctx, pageID, props, "🎧"); err != nil {
 		log.Fatalf("update notion: %v", err)
 	}
 	log.Printf("notion ok: synced %d properties to page %s", len(props), pageID)
