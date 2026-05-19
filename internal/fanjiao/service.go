@@ -10,6 +10,10 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
+// albumPageBaseURL 是 Fanjiao 公开专辑页的 URL 前缀, 拼上 albumID 即为该专辑的分享链接.
+// 不走 env: Python 版也是硬编码, 不随部署环境变. 真要配置化再 lift 到 Config.
+const albumPageBaseURL = "https://s.rela.me/c/1SqTNu?album_id="
+
 // AlbumPackage 是 FanjiaoService 聚合后的专辑数据包。
 type AlbumPackage struct {
 	Album           *Album
@@ -18,6 +22,7 @@ type AlbumPackage struct {
 	UpdateFrequency []string // Album.UpdateFrequency 经 FormatUpdateFrequency 格式化后的结果
 	Source          string   // "改编"/"原创"——Description.Additional 是否含"原著"决定
 	Commercial      string   // "商剧"/"非商"——Album.Price > 0 决定
+	AlbumLink       string   // Fanjiao 公开专辑页 URL: albumPageBaseURL + albumID
 }
 
 // AudioPackage 是 FanjiaoService 聚合后的单集音频数据包。
@@ -88,6 +93,7 @@ func (s *Service) FetchAlbumPackage(ctx context.Context, albumID string) (*Album
 		UpdateFrequency: FormatUpdateFrequency(album.UpdateFrequency),
 		Source:          source,
 		Commercial:      commercial,
+		AlbumLink:       albumPageBaseURL + albumID,
 	}, nil
 }
 

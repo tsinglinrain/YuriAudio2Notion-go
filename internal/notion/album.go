@@ -51,6 +51,7 @@ func BuildAlbumProperties(pkg *fanjiao.AlbumPackage, covers AlbumCoverIDs) Prope
 		string(notionfields.AlbumSupportingCV):          MultiSelect(suppCVs),
 		string(notionfields.AlbumSupportingCVRole):      MultiSelect(suppRoles),
 		string(notionfields.AlbumPlatform):              MultiSelect([]string{defaultPlatform}),
+		string(notionfields.AlbumLink):                  URL(pkg.AlbumLink),
 	}
 
 	// 有 file_upload_id 才写——empty 表示上传失败/跳过,不覆盖 Notion 现有值.
