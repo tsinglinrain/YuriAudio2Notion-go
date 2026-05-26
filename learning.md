@@ -1689,6 +1689,163 @@ func TestParseNames(t *testing.T) {
 
 **什么时候用 `package xxx_test` 黑盒模式**：写"使用方代码"的测试（验证导出 API 的 UX）、避免循环依赖、example 文档测试。绝大多数单测用白盒（同包）就好。
 
+### `httptest.NewServer`：测 HTTP 客户端（2026-05-20）
+
+测一个调外部 API 的 client（如 `fanjiao.Client.FetchAlbum`）有两种思路：
+
+| 思路 | 怎么搞 | 评价 |
+|---|---|---|
+| **接口替换**（gomock / testify） | 抽 `HTTPDoer interface { Do(*http.Request) (*http.Response, error) }`,prod 用真 client,test 注入 mock | Java/Python 老套路。Go 里**不推荐**——为了 mock 强行加抽象层,污染生产代码 |
+| **httptest.NewServer**（Go 惯用） | 起一个**真**HTTP server,监听 ephemeral port,客户端 baseURL 指向它 | 测**真实协议栈**,client 代码不动,stdlib 自带 |
+
+第一个套路是 Java 思维，Go 社区基本不用。第二个是 Go 的官方推荐。
+
+**核心模板**：
+
+```go
+import "net/http/httptest"
+
+func TestFetchAlbum_Success(t *testing.T) {
+    // 1. 起 fake server, handler 把请求抓到闭包变量
+    var gotReq *http.Request
+    srv := httptest.NewServer(http.HandlerFunc(
+        func(w http.ResponseWriter, r *http.Request) {
+            gotReq = r
+            _, _ = io.WriteString(w, `{"code":0,"data":{"name":"专辑"}}`)
+        }))
+    t.Cleanup(srv.Close)   // 比 defer 更语义化, testing 包识别 cleanup
+
+    // 2. 构造一个 baseURL 指向 srv.URL 的 client
+    //    同包测试可以直接 &Client{...} 改 unexported 字段
+    c := &Client{httpClient: &http.Client{Timeout: 2 * time.Second}, albumURL: srv.URL, salt: "X"}
+
+    // 3. 走业务调用, 然后断言响应解析 + 请求形状
+    album, err := c.FetchAlbum(context.Background(), "12345")
+    // ... assert album fields
+    // ... assert gotReq.URL.RawQuery / gotReq.Header.Get("signature")
+}
+```
+
+**4 个值得记住的点**：
+
+1. **`httptest.NewServer` 起真 HTTP 服务**，监听一个随机 ephemeral port (`127.0.0.1:0` → OS 分配)，`srv.URL` 拿到形如 `http://127.0.0.1:54321` 的根。比 mock 接口更"真实"——测的是 HTTP 协议栈全链路（headers / status / body / TLS 都可以模拟）。
+
+2. **请求抓快照模式**：handler 内只 `gotReq = r`，主测试函数返回后再断言。比在 handler 内 `t.Errorf` 清晰——失败行号对齐到当前 Test 函数，不在 handler 闭包里。⚠ 有 body 的请求（POST/PATCH）handler 内要 `io.ReadAll(r.Body)` 后再存，否则 body 关掉就没了。
+
+3. **断言"两套独立实现互证"**：测 `client.sign` 的签名，**别**用 `client.sign(q)` 当 `want`——它就是被测对象。我自己再算一遍 `md5(q+salt)` 当 `want`，client 哪天写错了立刻能查出。
+
+4. **`ctx` 真传到 HTTP 层的验证**：fake server `time.Sleep(200ms)`，ctx 50ms 超时；如果 client 没用 `NewRequestWithContext`，请求会傻等到 server 响应；用了的话，ctx 一到期，`http.Client.Do` 立刻返 `context deadline exceeded`。**这种"是否传 ctx"的 bug 极常见**，httptest 是验它的标准手段。
+
+**Python 类比**：`httpx.MockTransport` / `responses` 库做类似的事，但需要装第三方包；Go stdlib `net/http/httptest` 自带，是测 HTTP 客户端的事实标配。
+
+### 为可测性把 const baseURL 改成 Client 字段（2026-05-20）
+
+写 `notion.Client` 测试时撞到：`baseURL` 是 package-level `const`，没法把它替换成 httptest server 的地址。
+
+```go
+// 改前 (不可测):
+const baseURL = "https://api.notion.com/v1"
+func (c *Client) do(...) { url := baseURL + path; ... }
+
+// 改后 (可测):
+const defaultBaseURL = "https://api.notion.com/v1"
+type Client struct {
+    ...
+    baseURL string  // 生产 = defaultBaseURL; 测试 = srv.URL
+}
+func New(cfg *Config) *Client {
+    return &Client{baseURL: defaultBaseURL, ...}
+}
+func (c *Client) do(...) { url := c.baseURL + path; ... }
+```
+
+**当 const 阻碍测试时，把它降级成"有默认值的字段"**——是 Go 里非常常见的可测性重构。生产代码行为不变（New() 自动填默认），但测试有了注入点。
+
+**对比 Python**：Python 用 monkeypatch 改 module attribute 就能在测试里改 `BASE_URL`,生产代码不动；Go 静态强类型不让你 monkeypatch package const，所以把"可变"显式建模成字段。Go 强迫"可变性显式化"，是好事。
+
+**反模式**：为了 mock 抽一个 `BaseURLProvider interface { BaseURL() string }`——Java 思维，过度抽象。Go 的答案永远是"加个字段"。
+
+### PATCH/POST body 形状断言：`reflect.DeepEqual` on `map[string]any`（2026-05-20）
+
+GET 没 body，只验 query 即可。PATCH/POST 必须**验请求体形状**——这是 client 把业务结构序列化对不对的关键。套路：
+
+```go
+// 1. handler 内解 r.Body
+defer r.Body.Close()
+var gotBody map[string]any
+if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+    t.Fatalf("decode body: %v", err)
+}
+
+// 2. 构造期望形状, reflect.DeepEqual 比较
+wantBody := map[string]any{
+    "icon":       map[string]any{"type": "emoji", "emoji": "🎧"},
+    "properties": map[string]any{"Name": ...},
+}
+if !reflect.DeepEqual(gotBody, wantBody) {
+    t.Errorf("body = %#v\nwant   %#v", gotBody, wantBody)
+}
+```
+
+**两个坑**：
+
+1. **数字一律解成 `float64`**。`map[string]any` 反序列化 JSON 数字时,Go 的 `json` 包默认用 `float64`,不管你序列化前是 `int` 还是 `float`。所以期望值里写 `100` 会 fail(go 默认 `int`),要写 `float64(100)` 或干脆 `100.0`。
+
+2. **JSON object 反序列化成 `map[string]any`,JSON array 成 `[]any`**。期望嵌套形状里这两个**不能混**:
+   ```go
+   // 错: title 的值是数组, 但写成了 map
+   "title": map[string]any{"text": ...}
+   
+   // 对: 数组就是 []any
+   "title": []any{ map[string]any{"text": ...} }
+   ```
+
+3. **数据形状要和被测代码精确一致**。比如以为 `Title("hello")` 产生 `{"type":"text", "text":{...}}`,实际只有 `{"text":{...}}`——一个字段写错整个 DeepEqual 就 fail。先 `t.Logf("%#v", gotBody)` 跑一遍打出来再写 want,比凭记忆猜可靠。
+
+**替代方案**：单字段断言（`got["icon"].(map[string]any)["emoji"]`）。粒度细,但断言冗长。**核心字段用 DeepEqual,辅助字段单查**——折衷写法。
+
+### 测轮询循环：不依赖 `time.Sleep` 的状态机覆盖（2026-05-20）
+
+`WaitForFileUpload` 有 4 个退出条件:
+
+```go
+for {
+    fu, _ := c.RetrieveFileUpload(ctx, id)
+    switch fu.Status {
+    case "uploaded": return fu, nil       // ① 成功退出
+    case "failed":   return nil, error    // ② 失败退出
+    }
+    select {
+    case <-time.After(pollInterval):      // ③ 等 3 秒再查
+        continue
+    case <-deadlineCtx.Done():            // ④ ctx 取消退出
+        return nil, ctx.Err()
+    }
+}
+```
+
+直觉做法是"模拟 pending 3 次后变 uploaded",但那要 `9s × N` 测试时间。**更聪明**：所有 4 个退出路径**各写一个独立测试**,且都让 server 立即返回最终状态:
+
+| 测试 | server 返回 | 触发的退出 | 耗时 |
+|---|---|---|---|
+| `_Uploaded` | `status: uploaded` | ① | < 1ms,不进 select |
+| `_Failed` | `status: failed` | ② | < 1ms,不进 select |
+| `_PendingCtxCancel` | `status: pending` (永远) | ④,ctx 100ms 超时 | 100ms |
+| ③ 不测 | — | (`time.After` 是 stdlib,信它就行) | — |
+
+`_PendingCtxCancel` 是关键点:它**走进了 select 块**——这就证明了 pending 分支真在轮询(不进 select 它根本走不到 ctx 退出)。
+
+```go
+ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+defer cancel()
+start := time.Now()
+_, err := c.WaitForFileUpload(ctx, "x")
+// 关键: 验证耗时 < 1s, 证明 select 选了 ctx.Done(), 不是 poll 满 3s 再退
+if time.Since(start) > 1*time.Second { ... }
+```
+
+**通则**：测一个循环时，**不要测"循环本身能转"**，测"循环每个退出路径都能正确退出"。time.After 这种 stdlib 原语本身有保证,不必再测。
+
 ---
 
 ## 踩坑与报错
@@ -2037,5 +2194,58 @@ HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
   2. **`Server.WriteTimeout` 不取消 handler goroutine**——只关 TCP. handler 仍跑完, 副作用 (写下游 API) 仍产生。想真"截停业务"必须 handler 内主动用 `r.Context()` + `context.WithTimeout`, 并把 ctx 透到每个下游调用。
   3. **error message 把责任方写得很明确**——`Client.Timeout exceeded while awaiting headers` 一眼看出是 `http.Client.Timeout` (不是 ctx, 不是 server)。仔细读 error 形状能省一半排查时间。
   4. **文件 / 图片上传链路 timeout 必须给宽**——下游 (Notion) 内部要处理图片, 单次 POST 时间方差大。"给宽" 不是懒, 是正确的工程化选择。
+
+---
+
+### httptest.NewRecorder：测 handler 不起 server（2026-05-25）
+
+Session 1-2 用 `httptest.NewServer` 测**客户端**——客户端发请求到 fake server。
+Session 3 反过来：用 `httptest.NewRecorder` 测**服务端 handler**——不起 TCP listener，直接调 `handler.ServeHTTP(recorder, request)`。
+
+```go
+rr := httptest.NewRecorder()
+req := httptest.NewRequest(http.MethodPost, "/webhook-album", strings.NewReader(payload))
+req.Header.Set("YURI-API-KEY", "secret")
+
+handler.ServeHTTP(rr, req)
+
+// rr.Code = 状态码, rr.Body = 响应 body (*bytes.Buffer)
+```
+
+**Python 对照**：FastAPI 的 `TestClient(app)` 等价——都是"不开端口直接调 handler"。
+
+**4 个关键点**：
+
+1. **`httptest.NewRecorder` vs `httptest.NewServer`**——两端对称：
+   - `NewServer`：你写 **fake 服务端**，用来测 **client** 的请求是否正确
+   - `NewRecorder`：你调 **真 handler**，用来测 **server** 的响应是否正确
+
+2. **跨包测试：`SetBaseURL` 暴露 unexported 字段**——`notion.Client.baseURL` 是小写（包内可见），`client_test.go` 同包能直接构造。跨包（`api` 测 `notion`）不行。解法：加一个 `SetBaseURL(url string)` 方法，生产不调，测试时注入 fake URL。比 `export_test.go` 好——后者**只对同包 `_test` 可见，跨包无效**。
+
+3. **fake 双层：fanjiao fake + notion fake**——handler 测试是集成级的，一次请求穿透两个外部依赖。两个 fake httptest.Server 各自返回 canned JSON，handler 内部 service/client/builder 全走真实逻辑。这比 mock interface 的好处：**改了内部实现不用改测试**。
+
+4. **`decodeBody` 消费 `rr.Body` 后不能再 `.String()`**——`httptest.ResponseRecorder.Body` 是 `*bytes.Buffer`，`json.NewDecoder` 读完 buffer 就空了。后续断言用解出来的 `map[string]any`，不要再 `rr.Body.String()`。
+
+---
+
+### 中间件独立测试：不需要真路由（2026-05-25）
+
+```go
+okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+    fmt.Fprint(w, "ok")
+})
+mw := VerifyAPIKey("secret")
+h := mw(okHandler)
+
+rr := httptest.NewRecorder()
+req := httptest.NewRequest("GET", "/anything", nil)
+req.Header.Set("YURI-API-KEY", "secret")
+h.ServeHTTP(rr, req)
+// rr.Code == 200
+```
+
+中间件是 `func(http.Handler) http.Handler`——它不知道也不关心自己包的是什么 handler。测试时随便给一个 "到了就说 ok" 的 handler，专注验证中间件自己的逻辑（鉴权三态：有效/无效/未配置）。
+
+**Python 对照**：FastAPI 的 `Depends()` 也能独立测（用 `app.dependency_overrides`），但粒度没这么干净——Go 的中间件是**纯函数组合**，天然可测。
 
 ---
