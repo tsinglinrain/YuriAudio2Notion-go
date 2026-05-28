@@ -1,18 +1,18 @@
 # YuriAudio2Notion-go
 
-把 Fanjiao 平台上的百合广播剧 (Yuri radio drama) 元数据同步到 Notion 数据库的 webhook 服务,Go 重写版。
+用 Go 重写的 webhook 服务,把 Fanjiao 平台百合广播剧 (Yuri radio drama) 元数据同步到 Notion 数据库。
 
 Notion 页面上配一个 button,按一下 → Notion 把 payload POST 到本服务 → 服务并发拉 Fanjiao 数据 (album / CV / audio) → 上传封面 → 把结果 PATCH 回该 Notion 页面。
 
 ## 状态
 
-[`./YuriAudio2Notion/`](./YuriAudio2Notion/) Python 原版的 Go 重写,作者第一个非 trivial Go 项目,用于学 Go。**外部行为对齐 Python** (env 名 / Fanjiao 签名算法 / Notion 字段名常量),**内部结构按 Go 写**——见 `CLAUDE.md` "Mapping reference (Python → Go)"。
+[`./YuriAudio2Notion/`](./YuriAudio2Notion/) Python 原版的 Go 重写,作者第一个有点规模的 Go 项目,用于学 Go。**外部行为对齐 Python** (env 名 / Fanjiao 签名算法 / Notion 字段名常量),**内部结构按 Go 写**——见 `CLAUDE.md` "Mapping reference (Python → Go)"。
 
 ## 技术栈
 
 | 层 | 选型 | 理由 |
 |---|---|---|
-| HTTP server | stdlib `net/http` | 项目规模不够引 chi / gin |
+| HTTP server | stdlib `net/http` | 规模小,引 chi / gin 不划算 |
 | Notion 客户端 | raw `net/http` | `jomei/notionapi` 锁死 `Notion-Version: 2022-06-28`,本项目目标 `2026-03-11` |
 | 并发拉取 | `golang.org/x/sync/errgroup` | Album + CV 并发,任一失败立刻 cancel 另一路 |
 | 日志 | `log/slog` | dev = text, prod = json |
@@ -41,7 +41,7 @@ cp .env.template .env
 - `FANJIAO_SALT`, `FANJIAO_BASE_URL`, `FANJIAO_CV_BASE_URL`, `FANJIAO_AUDIO_BASE_URL` — Fanjiao API 接入
 
 可选:
-- `API_KEY` — 不设则任何人能调 webhook (启动时打 warn);设了的话请求需带 `YURI-API-KEY` header 或 `api_key` query
+- `API_KEY` — 未设置则 webhook 无鉴权 (启动时 warn);设置后请求需带 `YURI-API-KEY` header 或 `api_key` query
 - `ENV` — `development` (default) / `production`,影响 slog handler 格式
 - `PORT` — 默认 `5050`
 
@@ -75,7 +75,7 @@ go build -o yuri-server ./cmd/server
 
 Notion 按钮配置: URL 填 `https://你的服务地址:5050/webhook-album` 之类,header 加 `YURI-API-KEY: <你的-API_KEY>`。
 
-> 路径名和 Python 版**故意不同**: Python 沿用 Notion UI 的 "data source" / "song" 术语,语义不够准确。详见 `CLAUDE.md` "Diverged on purpose"。
+> 路径名和 Python 版**故意不同**: Python 沿用 Notion UI 的 "data source" / "song" 术语,语义对不上。详见 `CLAUDE.md` "Diverged on purpose"。
 
 ## Docker
 
@@ -90,16 +90,12 @@ docker compose down -v            # 连 ./data 一起清掉
 
 ## Cover cache
 
-Notion 的 file uploads 一旦创建无法删除,失败/重复上传会在 integration 的存储空间留孤儿。本服务把 `canonical_url → file_upload_id` 映射持久化到 `cover_cache.json`,每次同步先查 cache + 校验有效性,命中则直接复用,不再重传。
+Notion file_upload 创建后无法删除,重复上传会在 integration 存储里留孤儿。本服务把 `url → file_upload_id` 持久化到 `cover_cache.json` 避免重传。位置:
 
-文件位置:
+- 本地运行: `<执行目录>/cover_cache.json` (通常是项目根)
+- 容器运行: `/app/data/cover_cache.json`,宿主机 `./data/cover_cache.json`
 
-| 启动方式 | 路径 |
-|---|---|
-| `go run ./cmd/server` | `<执行目录>/cover_cache.json` (通常是项目根) |
-| `docker compose up` | 容器内 `/app/data/cover_cache.json`,宿主机 `./data/cover_cache.json` |
-
-`cover_cache.json` 已 gitignore。容器内必须挂 volume,否则每次重启都会再产生孤儿。
+容器必须挂 volume,否则每次重启都会产生孤儿。详细机制见 `CLAUDE.md` "Cover cache" 章节。
 
 ## 在中国运行
 
@@ -113,9 +109,9 @@ go run ./cmd/server
 
 Go 的 `http.DefaultTransport` 自动读 `HTTPS_PROXY`,代码不需要改。
 
-Docker 容器里 `127.0.0.1` 是容器自身,**不是宿主机** — 用 `host.docker.internal` 并在 Clash "Allow LAN" 打勾,再在 `compose.yml` 的 `extra_hosts` 加 `host-gateway` 映射。详见 `learning.md` 踩坑章节。
+Docker 容器里 `127.0.0.1` 是容器自身,**不是宿主机**。用 `host.docker.internal` 访问宿主,Clash 需勾 "Allow LAN",`compose.yml` 加 `extra_hosts: host-gateway` 映射。详见 `learning.md` 踩坑章节。
 
-Fanjiao 接口不需要代理直连即可。
+Fanjiao 接口直连即可,不需要代理。
 
 ## 项目结构
 
@@ -159,4 +155,4 @@ go test -cover ./...         # 覆盖率
 
 ## License
 
-个人项目,暂未明确 license。如需复用请联系作者。
+无 license,复用前联系作者。

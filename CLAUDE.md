@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 This repository is a **Go-language rewrite** of the Python project at `./YuriAudio2Notion/` — the user's first non-trivial Go project, used as a vehicle to learn Go while reproducing a known-good design.
 
-- **Module**: `github.com/tsinglinrain/yuriaudio2notion-go` (Go 1.26, initialized 2026-04-20)
+- **Module**: `github.com/tsinglinrain/yuriaudio2notion-go` (Go 1.25, initialized 2026-04-20)
 - **HTTP server**: stdlib `net/http` only (no framework; `chi` / `gin` were considered and rejected for being unnecessary at this scale)
 - **Notion**: raw `net/http` against the REST API (no SDK; `jomei/notionapi` was rejected because it pins `Notion-Version: 2022-06-28` and this project targets 2026-03-11)
 - **Concurrency**: `golang.org/x/sync/errgroup` for the parallel Fanjiao Album + CV fetch
@@ -86,7 +86,8 @@ All require `YURI-API-KEY` header or `api_key` query when `API_KEY` is set in en
 │   ├── server/            # main HTTP server entrypoint (graceful shutdown)
 │   ├── probe/             # CLI smoke test for fanjiao.Client (album/CV/audios)
 │   ├── audio_probe/       # CLI smoke test for audio fetch
-│   └── sync_prob/         # end-to-end smoke: fetch fanjiao → write Notion
+│   ├── sync_prob/         # end-to-end smoke: fetch fanjiao → write Notion
+│   └── simulate/          # 模拟 Notion 按钮点击，POST JSON 到本地 webhook
 ├── internal/
 │   ├── api/               # HTTP server
 │   │   ├── server.go      # Server struct, routes, handlers
@@ -123,6 +124,7 @@ staticcheck ./...                       # optional, third-party
 go run ./cmd/server                     # webhook server on :PORT
 go run ./cmd/probe <album_id>           # Fanjiao album+CV probe
 go run ./cmd/sync_prob <album_id> <page_id>   # end-to-end probe
+go run ./cmd/simulate <endpoint> <json_file> # simulate Notion button click
 
 # Test
 go test ./...                           # all tests
@@ -144,7 +146,7 @@ docker compose down                     # stop + remove (volume kept)
 docker compose down -v                  # also nuke ./data (cover cache)
 ```
 
-`Dockerfile` is multi-stage (golang:1.25-alpine builder → alpine runtime, ~15MB final). The binary is statically linked (`CGO_ENABLED=0`) so the runtime image needs only `ca-certificates` for HTTPS. Cover cache lives in `/app/data/cover_cache.json`, mounted to `./data` on the host — without this volume, every container restart would create new orphan `file_upload_id`s in the Notion integration. Compose reads env vars from a sibling `.env` file (same `.env` you use for `go run ./cmd/server`); set `HTTPS_PROXY=http://host.docker.internal:7890` there to route through Clash on the host.
+`Dockerfile` is multi-stage (golang:1.25-alpine builder → alpine runtime, ~10MB final). The binary is statically linked (`CGO_ENABLED=0`) so the runtime image needs only `ca-certificates` for HTTPS. Cover cache lives in `/app/data/cover_cache.json`, mounted to `./data` on the host — without this volume, every container restart would create new orphan `file_upload_id`s in the Notion integration. Compose reads env vars from a sibling `.env` file (same `.env` you use for `go run ./cmd/server`); set `HTTPS_PROXY=http://host.docker.internal:7890` there to route through Clash on the host.
 
 ### Running against Notion API from China
 
