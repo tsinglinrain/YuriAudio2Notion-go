@@ -1,0 +1,106 @@
+{
+  "source": {
+    "type": "automation",
+    "automation_id": "1c499f72-bada-80b4-ba9d-004d5168e792",
+    "action_id": "1c499f72-bada-808d-909f-005ae889136d",
+    "event_id": "25d55133-b2b4-4821-b87c-068f90d7fc2e",
+    "user_id": "e3acda97-15e8-4883-a7c8-07141d9ef043",
+    "attempt": 1
+  },
+  "data": {
+    "object": "page",
+    "id": "36e99f72bada80799354f4663b83ce36",
+    "created_time": "2025-11-07T11:25:00.000Z",
+    "last_edited_time": "2025-11-07T11:36:00.000Z",
+    "created_by": {
+      "object": "user",
+      "id": "e3acda97-15e8-4883-a7c8-07141d9ef043"
+    },
+    "last_edited_by": {
+      "object": "user",
+      "id": "e3acda97-15e8-4883-a7c8-07141d9ef043"
+    },
+    "cover": null,
+    "icon": null,
+    "parent": {
+      "type": "data_source_id",
+      "data_source_id": "1b899f72-bada-802f-b563-000bf5c26e1c",
+      "database_id": "1b899f72-bada-80e0-8c7c-d639f1df85af"
+    },
+    "archived": false,
+    "in_trash": false,
+    "is_locked": false,
+    "properties": {
+      "Upload URL": {
+        "id": "fk_K",
+        "type": "url",
+        "url": "https://s.rela.me/c/1SqTNu?album_id=110750"
+      },
+      "Audio_URL": {
+        "id": "fkk_K",
+        "type": "url",
+        "url": "https://s.rela.me/c/1SqTNu?album_id=111426&audio_id=117294"
+      },
+      "FanjiaoAlbumID": {
+        "id": "zwGi",
+        "type": "number",
+        "number": 111422
+      },
+      "Update_selection": {
+        "id": "H%5EXV",
+        "type": "multi_select",
+        "multi_select": [
+          {
+            "id": "611fa5fc-14b9-4455-b93e-75c860a67d88",
+            "name": "Cover_horizontal",
+            "color": "orange"
+          },
+          {
+            "id": "34fca6d0-f31c-45c6-9220-fd076503ca72",
+            "name": "Cover_square",
+            "color": "blue"
+          },
+          {
+            "id": "db002288-85ae-408a-a9eb-43a6240fe1bc",
+            "name": "播放",
+            "color": "gray"
+          },
+          {
+            "id": "9ea7a7b2-1a85-45dd-a86f-8209fab367a2",
+            "name": "追剧",
+            "color": "purple"
+          }
+        ]
+      },
+      "UpdateAudioSelection": {
+        "id": "H%5EXV",
+        "type": "multi_select",
+        "multi_select": [
+          {
+            "id": "611fa5fc-14b9-4455-b93e-75c860a67d88",
+            "name": "Publish Date",
+            "color": "orange"
+          },
+          {
+            "id": "34fca6d0-f31c-45c6-9220-fd076503ca72",
+            "name": "Description",
+            "color": "blue"
+          },
+          {
+            "id": "db002288-85ae-408a-a9eb-43a6240fe1bc",
+            "name": "播放",
+            "color": "gray"
+          },
+          {
+            "id": "db002288-85ae-408a-a9eb-43a6240fe1bc",
+            "name": "Name",
+            "color": "gray"
+          }
+        ]
+      }
+    },
+    "url": "https://www.notion.so/2a499f72bada8069beaae0d2608ecab9",
+    "public_url": null,
+    "request_id": "0b7bf57b-d26d-4378-81b7-ac0f36f8f945"
+  }
+}
