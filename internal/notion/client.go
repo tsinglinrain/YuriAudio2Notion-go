@@ -13,13 +13,14 @@ import (
 )
 
 const (
-	baseURL       = "https://api.notion.com/v1"
-	notionVersion = "2026-03-11" // Notion-Version header
+	defaultBaseURL = "https://api.notion.com/v1"
+	notionVersion  = "2026-03-11" // Notion-Version header
 )
 
 // Client 是 Notion API 访问入口，并发安全，整个应用共用一个实例。
 type Client struct {
 	httpClient   *http.Client
+	baseURL      string // 生产用 defaultBaseURL; 测试时指向 httptest server
 	token        string
 	dataSourceID string
 }
@@ -28,10 +29,14 @@ type Client struct {
 func New(cfg *config.Config) *Client {
 	return &Client{
 		httpClient:   &http.Client{Timeout: 60 * time.Second},
+		baseURL:      defaultBaseURL,
 		token:        cfg.NotionToken,
 		dataSourceID: cfg.NotionDataSourceID,
 	}
 }
+
+// SetBaseURL 覆盖 baseURL，仅用于测试（指向 httptest.Server）。
+func (c *Client) SetBaseURL(url string) { c.baseURL = url }
 
 // Properties 是 page properties 的集合：key 是 Notion 字段名（用 notionfields 常量），
 // value 是 property.go 里构造器返回的那种 map。
@@ -75,7 +80,7 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any)
 		reader = bytes.NewReader(buf)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, method, baseURL+path, reader)
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, reader)
 	if err != nil {
 		return fmt.Errorf("build request: %w", err)
 	}
