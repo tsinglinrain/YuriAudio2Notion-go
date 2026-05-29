@@ -145,13 +145,18 @@ func (c *CoverCache) flushLocked() error {
 	return nil
 }
 
-// canonicalizeURL 把 Fanjiao CDN URL 标准化:
-// 去掉 "?" 之后的所有 query params——它们是 imageMogr2/crop/format 等 transformer,
-// 砍掉后是全分辨率原图. 这条 URL 也就是缓存 key.
+// canonicalizeURL 把 Fanjiao CDN URL 标准化, 这条 URL 也是缓存 key:
+//  1. 去掉 "?" 之后的所有 query params——它们是 imageMogr2/crop/format 等 transformer,
+//     砍掉后是全分辨率原图.
+//  2. http:// → https:// 强制升级——同一张图无论用什么 scheme 都映射到同一个 key,
+//     避免 http/https 各占一份缓存. Notion 拉外链也更稳.
 func canonicalizeURL(rawURL string) string {
 	// strings.Cut 比 IndexByte+slice 更简洁:
 	// before, _, _ := Cut(s, sep) 直接返回 sep 前的部分;
 	// sep 不存在时 before == s, 行为完全一致.
 	before, _, _ := strings.Cut(rawURL, "?")
+	if rest, ok := strings.CutPrefix(before, "http://"); ok {
+		before = "https://" + rest
+	}
 	return before
 }
