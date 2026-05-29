@@ -153,8 +153,7 @@ func TestCanonicalizeURL(t *testing.T) {
 		{"多个 ? 只切第一个", "only?one?question", "only"},
 		{"http:// 升级为 https://", "http://static.rela.me/img.png", "https://static.rela.me/img.png"},
 		{"http:// + query 同时处理", "http://x.com/a?b=c", "https://x.com/a"},
-		{"https:// 原样保持", "https://x.com/a", "https://x.com/a"},
-		{"https 前缀不被误升级", "https://x.com/a", "https://x.com/a"},
+		{"https 前缀不被误升级 (HasPrefix 不会把 https 当成 http)", "https://x.com/a", "https://x.com/a"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

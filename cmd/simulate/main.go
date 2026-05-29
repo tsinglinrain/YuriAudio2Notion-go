@@ -11,12 +11,12 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/joho/godotenv"
@@ -50,7 +50,7 @@ func main() {
 	url := "http://localhost:" + port + endpoint
 	log.Printf("POST %s (%d bytes)", url, len(raw))
 
-	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(string(raw)))
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(raw))
 	if err != nil {
 		log.Fatalf("build request: %v", err)
 	}
