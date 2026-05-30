@@ -99,7 +99,11 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 //  2. 调用 fanjiao service 并发拉 Album + CV + 跑 description 解析
 //  3. 映射成 Notion properties，PATCH 回 Notion 页面
 func (s *Server) handleAlbum(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	// 出站 ctx 与入站解耦: Notion 按钮 ~10s 就放弃, 不能让它关连接时把我们到 fanjiao /
+	// Notion 的请求一起 cancel 掉. WithoutCancel 保留 ctx 里的 values (slog trace 等),
+	// 屏蔽 cancel 信号; 再套自己的 2 分钟超时兜底.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Minute)
+	defer cancel()
 
 	payload, ok := decodeWebhookPayload(w, r)
 	if !ok {
@@ -148,7 +152,9 @@ func (s *Server) handleAlbum(w http.ResponseWriter, r *http.Request) {
 // 与 /webhook-album 的唯一区别：只更新 payload 里 Update_selection 勾选的那些字段。
 // 适用场景：专辑数据已经存在，只想刷新某几个字段（例如只刷新"播放"和"Tags"）。
 func (s *Server) handleAlbumUpdate(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	// 见 handleAlbum 注释——同样的入/出站 ctx 解耦.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Minute)
+	defer cancel()
 
 	payload, ok := decodeWebhookPayload(w, r)
 	if !ok {
@@ -254,7 +260,9 @@ func (s *Server) handleDebug(w http.ResponseWriter, r *http.Request) {
 //  2. 调用 fanjiao service 并发拉 Audio
 //  3. 映射成 Notion properties，PATCH 回 Notion 页面
 func (s *Server) handleAudio(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	// 见 handleAlbum 注释——同样的入/出站 ctx 解耦.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Minute)
+	defer cancel()
 
 	payload, ok := decodeWebhookPayload(w, r)
 	if !ok {
@@ -303,7 +311,9 @@ func (s *Server) handleAudio(w http.ResponseWriter, r *http.Request) {
 // 与 /webhook-audio 的唯一区别：只更新 payload 里 UpdateAudioSelection 勾选的那些字段。
 // 适用场景：歌曲数据已经存在，只想刷新某几个字段（例如只刷新"播放"和"演唱"）。
 func (s *Server) handleAudioUpdate(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	// 见 handleAlbum 注释——同样的入/出站 ctx 解耦.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Minute)
+	defer cancel()
 
 	payload, ok := decodeWebhookPayload(w, r)
 	if !ok {

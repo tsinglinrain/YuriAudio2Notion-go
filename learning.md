@@ -1237,6 +1237,36 @@ func chain(mws ...Middleware) Middleware {
 - `r` = "request"，`*http.Request` struct 指针（**带 `*`**，避免拷贝）。
 - `next` = 中间件里对"下一层 handler"的惯用名。传给下一层时写 `next.ServeHTTP(w, r)`。
 
+### 入站 ctx 不要直接喂给出站请求（2026-05-30）
+
+线上踩到的：Notion 按钮点 `/webhook-album`，14 秒后日志报
+`update notion: ...: context canceled`、HTTP 502，**但 Notion 页面其实更新成功了**。
+
+原因链：
+1. handler 写 `ctx := r.Context()`，把入站请求的 ctx 一路传给下游 fanjiao + Notion 调用
+2. Notion 按钮硬超时 ~10s，到点直接关掉到我们的 TCP 连接
+3. Go `http.Server` 检测到客户端断连，**自动 cancel `r.Context()`**
+4. 此时下游 `http.Client.Do` 看到 `ctx.Done()`，立刻 abort → `context canceled`
+5. **但** PATCH 请求体可能已经发完，Notion 服务端照样写了数据库，只是没法把 200 回给我们
+
+教训：**入站 ctx 表示"客户端还在等"，不代表"业务该不该继续"**。
+按钮型 webhook 这种"打了就跑"的场景，下游必须解耦：
+
+```go
+// 保留 ctx 里的 values (slog trace、deadline 等), 屏蔽 cancel 信号
+ctx, cancel := context.WithTimeout(
+    context.WithoutCancel(r.Context()),   // Go 1.21+
+    2*time.Minute,                         // 自己兜底超时
+)
+defer cancel()
+```
+
+`context.WithoutCancel` 是 Go 1.21 加的，专治这种场景。之前要自己 `context.Background()` + 手动复制 values，麻烦且容易漏。
+
+进阶玩法：直接 `202 Accepted` 立刻返回 + `go func() { ... }()` 异步跑。代价是按钮拿不到"业务失败"的反馈，只能看日志。
+
+Python 版没这问题——FastAPI 默认 worker 不会因为客户端断连就 cancel handler。Go 的 `net/http` 默认更严格，反映了语言对资源回收的态度差异。
+
 ---
 
 ## HTTP 客户端
