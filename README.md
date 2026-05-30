@@ -2,18 +2,20 @@
 
 用 Go 重写的 webhook 服务,把 Fanjiao 平台百合广播剧 (Yuri radio drama) 元数据同步到 Notion 数据库。
 
-Notion 页面上配一个 button,按一下 → Notion 把 payload POST 到本服务 → 服务并发拉 Fanjiao 数据 (album / CV / audio) → 上传封面 → 把结果 PATCH 回该 Notion 页面。
+`Notion Data Source` 页面上增添一个 `button` property,按一下 → Notion 把 payload POST 到本服务 → 服务并发拉 Fanjiao 数据 (album / CV / audio) → 上传封面 → 把结果 PATCH 回该 Notion 页面。
 
 ## 状态
 
-[`./YuriAudio2Notion/`](./YuriAudio2Notion/) Python 原版的 Go 重写,作者第一个有点规模的 Go 项目,用于学 Go。**外部行为对齐 Python** (env 名 / Fanjiao 签名算法 / Notion 字段名常量),**内部结构按 Go 写**——见 `CLAUDE.md` "Mapping reference (Python → Go)"。
+[`YuriAudio2Notion`](https://github.com/tsinglinrain/YuriAudio2Notion) Python 原版的 Go 重写,作者第一个有点规模的 Go 项目,用于学 Go。**外部行为对齐 Python** (env 名 / Fanjiao 签名算法 / Notion 字段名常量),**内部结构按 Go 写**——见 `CLAUDE.md` "Mapping reference (Python → Go)"。
+
+感谢Claude的辅助。
 
 ## 技术栈
 
 | 层 | 选型 | 理由 |
 |---|---|---|
 | HTTP server | stdlib `net/http` | 规模小,引 chi / gin 不划算 |
-| Notion 客户端 | raw `net/http` | `jomei/notionapi` 锁死 `Notion-Version: 2022-06-28`,本项目目标 `2026-03-11` |
+| Notion 客户端 | raw `net/http` | `jomei/notionapi` 一直没更新, 锁死 `Notion-Version: 2022-06-28`,本项目目标 `2026-03-11` |
 | 并发拉取 | `golang.org/x/sync/errgroup` | Album + CV 并发,任一失败立刻 cancel 另一路 |
 | 日志 | `log/slog` | dev = text, prod = json |
 | 配置 | `github.com/joho/godotenv` + struct | 启动时 fail-fast 校验 |
