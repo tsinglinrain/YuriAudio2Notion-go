@@ -486,16 +486,23 @@ func (s *Server) uploadAlbumCovers(ctx context.Context, album *fanjiao.Album, wa
 
 // uploadAudioCover 上传单集音频的 cover 到 Notion.
 // 同样 best-effort, 失败返回 "" → BuildAudioProperties 不写该字段.
+//
+// 源 URL 优先级: CoverSquare (方版, Notion 卡片显示更协调) > Cover (竖版回退).
+// 两者都空 → 返回 "" 跳过上传.
 func (s *Server) uploadAudioCover(ctx context.Context, audio *fanjiao.Audio, wantedFields map[string]bool) string {
-	if audio.Cover == "" {
+	srcURL := audio.CoverSquare
+	if srcURL == "" {
+		srcURL = audio.Cover
+	}
+	if srcURL == "" {
 		return ""
 	}
 	if wantedFields != nil && !wantedFields[string(notionfields.AudioCover)] {
 		return ""
 	}
-	id, err := s.coverCache.Upload(ctx, audio.Cover, audio.Name+"_cover")
+	id, err := s.coverCache.Upload(ctx, srcURL, audio.Name+"_cover")
 	if err != nil {
-		slog.WarnContext(ctx, "upload audio cover failed", "src", audio.Cover, "err", err)
+		slog.WarnContext(ctx, "upload audio cover failed", "src", srcURL, "err", err)
 		return ""
 	}
 	return id

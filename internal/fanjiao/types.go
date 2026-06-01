@@ -47,8 +47,8 @@ type Audio struct {
 	AudioID     int       `json:"audio_id"`
 	Name        string    `json:"name"`
 	Description string    `json:"description"`
-	Cover       string    `json:"cover"`
-	Square      string    `json:"square"`
+	Cover       string    `json:"cover"`  // 竖版封面 (回退用)
+	CoverSquare string    `json:"square"` // 方版封面 (Notion 卡片首选)
 	PublishDate time.Time `json:"publish_date"`
 	Play        int       `json:"play"`
 	Subtitle    string    `json:"subtitle"`
