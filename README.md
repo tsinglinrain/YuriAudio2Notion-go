@@ -34,12 +34,11 @@ go mod download
 
 ```bash
 cp .env.template .env
-# 填入 Notion token / data_source_id, Fanjiao salt / base URLs
+# 填入 Notion token, Fanjiao salt / base URLs
 ```
 
 必填:
 - `NOTION_TOKEN` — Notion integration token
-- `NOTION_DATA_SOURCE_ID` — Notion 2025 改版后 database 下的 data source ID
 - `FANJIAO_SALT`, `FANJIAO_BASE_URL`, `FANJIAO_CV_BASE_URL`, `FANJIAO_AUDIO_BASE_URL` — Fanjiao API 接入
 
 可选:

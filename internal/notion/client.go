@@ -19,19 +19,17 @@ const (
 
 // Client 是 Notion API 访问入口，并发安全，整个应用共用一个实例。
 type Client struct {
-	httpClient   *http.Client
-	baseURL      string // 生产用 defaultBaseURL; 测试时指向 httptest server
-	token        string
-	dataSourceID string
+	httpClient *http.Client
+	baseURL    string // 生产用 defaultBaseURL; 测试时指向 httptest server
+	token      string
 }
 
 // New 从 Config 构造 Client。
 func New(cfg *config.Config) *Client {
 	return &Client{
-		httpClient:   &http.Client{Timeout: 60 * time.Second},
-		baseURL:      defaultBaseURL,
-		token:        cfg.NotionToken,
-		dataSourceID: cfg.NotionDataSourceID,
+		httpClient: &http.Client{Timeout: 60 * time.Second},
+		baseURL:    defaultBaseURL,
+		token:      cfg.NotionToken,
 	}
 }
 
@@ -53,19 +51,6 @@ func (c *Client) UpdatePage(ctx context.Context, pageID string, props Properties
 		"properties": props,
 	}
 	return c.do(ctx, http.MethodPatch, "/pages/"+pageID, body, nil)
-}
-
-// CreatePage 在当前 data source 下创建新页面。emoji 空则用默认 🎧。
-func (c *Client) CreatePage(ctx context.Context, props Properties, emoji string) error {
-	if emoji == "" {
-		emoji = "🎧"
-	}
-	body := map[string]any{
-		"parent":     map[string]any{"data_source_id": c.dataSourceID},
-		"icon":       map[string]any{"type": "emoji", "emoji": emoji},
-		"properties": props,
-	}
-	return c.do(ctx, http.MethodPost, "/pages", body, nil)
 }
 
 // do 是所有 Notion 请求共享的底层：序列化 body、加 header、发请求、按需解码响应。

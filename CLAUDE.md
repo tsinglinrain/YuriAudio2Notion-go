@@ -64,7 +64,7 @@ All require `YURI-API-KEY` header or `api_key` query when `API_KEY` is set in en
 ## Behaviour preserved from Python
 
 - **Fanjiao request signature**: `md5(query_params + FANJIAO_SALT)` sent as the `signature` header (`internal/fanjiao/client.go`).
-- **Env-var names** exactly as in `.env.template`: `FANJIAO_SALT`, `FANJIAO_BASE_URL`, `FANJIAO_CV_BASE_URL`, `FANJIAO_AUDIO_BASE_URL`, `NOTION_TOKEN`, `NOTION_DATA_SOURCE_ID`, `API_KEY`, `ENV`, `PORT`.
+- **Env-var names** exactly as in `.env.template`: `FANJIAO_SALT`, `FANJIAO_BASE_URL`, `FANJIAO_CV_BASE_URL`, `FANJIAO_AUDIO_BASE_URL`, `NOTION_TOKEN`, `API_KEY`, `ENV`, `PORT`.
 - **Notion field names** exactly as the live Notion database (`internal/notionfields/album.go` + `audio.go`).
 - **Description parsing rules** mirror `app/core/description_parser.py` and `description_audio_parser.py`.
 
@@ -103,7 +103,7 @@ All require `YURI-API-KEY` header or `api_key` query when `API_KEY` is set in en
 │   │   ├── audio.go       # FindAudio helper
 │   │   └── description_test.go
 │   ├── notion/            # Notion API client + property builders
-│   │   ├── client.go      # Client, UpdatePage, CreatePage
+│   │   ├── client.go      # Client, UpdatePage
 │   │   ├── property.go    # Title / RichText / Number / Select / MultiSelect / ...
 │   │   ├── album.go       # BuildAlbumProperties + Subset
 │   │   └── audio.go       # BuildAudioProperties

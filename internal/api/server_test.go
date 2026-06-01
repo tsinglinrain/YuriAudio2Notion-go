@@ -80,7 +80,6 @@ func newTestHandler(t *testing.T) http.Handler {
 		FanjiaoCVBaseURL:    fjSrv.URL + "/cv",
 		FanjiaoAudioBaseURL: fjSrv.URL + "/audio",
 		NotionToken:         "test-token",
-		NotionDataSourceID:  "test-ds-id",
 	}
 
 	fjClient := fanjiao.New(cfg)

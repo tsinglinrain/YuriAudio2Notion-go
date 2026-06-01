@@ -27,8 +27,7 @@ type Config struct {
 	FanjiaoAudioBaseURL string
 
 	// Notion
-	NotionToken        string
-	NotionDataSourceID string
+	NotionToken string
 
 	// Webhook 鉴权（可选；未设置则放行所有请求并打印 warning）
 	APIKey string
@@ -61,7 +60,6 @@ func Load() (*Config, error) {
 		{"FANJIAO_CV_BASE_URL", &cfg.FanjiaoCVBaseURL},
 		{"FANJIAO_AUDIO_BASE_URL", &cfg.FanjiaoAudioBaseURL},
 		{"NOTION_TOKEN", &cfg.NotionToken},
-		{"NOTION_DATA_SOURCE_ID", &cfg.NotionDataSourceID},
 	}
 	var missing []string
 	for _, r := range required {

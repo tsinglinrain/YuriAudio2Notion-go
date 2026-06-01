@@ -21,13 +21,12 @@ import (
 //   3. 轮询循环的退出条件全部测到, 不依赖 time.Sleep(uploadPollInterval)
 
 // newTestNotionClient: 同包构造, 把 baseURL 指向 fake server.
-// token / dataSourceID 给固定值便于断言.
+// token 给固定值便于断言.
 func newTestNotionClient(srvURL string) *Client {
 	return &Client{
-		httpClient:   &http.Client{Timeout: 2 * time.Second},
-		baseURL:      srvURL,
-		token:        "test-token",
-		dataSourceID: "test-data-source-id",
+		httpClient: &http.Client{Timeout: 2 * time.Second},
+		baseURL:    srvURL,
+		token:      "test-token",
 	}
 }
 
@@ -123,43 +122,6 @@ func TestUpdatePage_CustomEmoji(t *testing.T) {
 	}
 	if gotIcon["emoji"] != "🎵" {
 		t.Errorf("emoji = %v, want 🎵", gotIcon["emoji"])
-	}
-}
-
-// ── CreatePage: POST /pages + parent 字段 ──────────────────────────────
-
-func TestCreatePage_Success(t *testing.T) {
-	var (
-		gotMethod string
-		gotPath   string
-		gotBody   map[string]any
-	)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotMethod = r.Method
-		gotPath = r.URL.Path
-		gotBody = readJSONBody(t, r)
-		_, _ = io.WriteString(w, `{}`)
-	}))
-	t.Cleanup(srv.Close)
-
-	c := newTestNotionClient(srv.URL)
-	if err := c.CreatePage(context.Background(), Properties{}, ""); err != nil {
-		t.Fatalf("CreatePage: %v", err)
-	}
-
-	if gotMethod != http.MethodPost {
-		t.Errorf("method = %s, want POST", gotMethod)
-	}
-	if gotPath != "/pages" {
-		t.Errorf("path = %q, want /pages", gotPath)
-	}
-
-	parent, ok := gotBody["parent"].(map[string]any)
-	if !ok {
-		t.Fatalf("parent field missing or wrong type: %#v", gotBody["parent"])
-	}
-	if parent["data_source_id"] != "test-data-source-id" {
-		t.Errorf("parent.data_source_id = %v, want test-data-source-id", parent["data_source_id"])
 	}
 }
 
