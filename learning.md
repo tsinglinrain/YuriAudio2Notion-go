@@ -1277,6 +1277,43 @@ Python 版没这问题——FastAPI 默认 worker 不会因为客户端断连就
 - 默认 `http.Client{}` 没有超时，**生产代码必须设置 Timeout**。
 - _待补充：MD5 签名、Header 设置、URL 构造_
 
+### 接口语义不能凭名字猜——必须探针验证 (2026-05-31)
+
+Fanjiao `/audio/web/data?album_id=X&audio_id=Y` 接口，从 URL 路径和参数看像是
+"list 接口加可选过滤"，但实测三种 query 的行为是:
+
+| query | code | audios_list | 实际含义 |
+|---|---|---|---|
+| `album_id` 单独 | 0 | 1 条 (首集) | 默认回退到首集 |
+| `album_id + audio_id` 有效 | 0 | 1 条 (命中) | 正常路径 |
+| `album_id + audio_id=` 空 | 0 | 1 条 (首集) | 同"单独 album_id" |
+| 无效 audio_id | 61001 | 0 | 业务错误码 |
+| 无效 album_id | 60101 | 0 | 业务错误码 |
+
+结论:
+1. **接口永远只返回 1 条**, 不是 list, 不能用来取全部音频
+2. **audio_id 缺失/为空时静默回退首集**——典型 footgun, 调用方必须在传参前校验
+3. 我们的 `extractAudioIDs` (handler 层) 已经校验 audio_id 非空, 所以业务安全; client 层不再加防御性校验
+
+教训: 别凭路径名 (`/data` / `/list`) 想当然认为接口语义, 写个临时探针打几把就清楚了.
+写了 `cmd/api_explore` 跑完即删——这种探索性脚本不进 main 二进制, 也不入 git.
+
+### 用更小的响应类型, 不照搬服务端形状 (2026-05-31)
+
+Fanjiao 这个接口的响应 `data` 字段是完整 album 形状 + `audios_list`, 但业务只需
+单集那条. 与其声明完整 Album 形状去接, 不如:
+
+```go
+type audioDataResp struct {
+    AudiosList []Audio `json:"audios_list"`
+}
+```
+
+只声明用得上的字段, 其余 `encoding/json` 自动忽略 (Go 默认宽松, 对立于 Pydantic
+默认严格). 调用方拿到 `[]Audio`, 取 `[0]` 即所求.
+
+小写包私有 (`audioDataResp`) 因为它纯粹是 wire 形状, 不该泄露到包外.
+
 ---
 
 ## JSON 与 struct tags
