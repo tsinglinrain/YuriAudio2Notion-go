@@ -39,7 +39,7 @@ notionfields                                  (used by both api & notion mappers
 Two parallel pipelines mirror the Python reference:
 
 - **Album pipeline**: `fanjiao.Service.FetchAlbumPackage` (concurrent Album + CV fetch via `errgroup` + local description parse) → `notion.BuildAlbumProperties` → `notion.Client.UpdatePage`
-- **Audio pipeline**: `fanjiao.Service.FetchAudioPackage` (single-audio fetch via `/audio/web/data?album_id=X&audio_id=Y` + audio description parse) → `notion.BuildAudioProperties` → `notion.Client.UpdatePage`
+- **Audio pipeline**: `fanjiao.Service.FetchAudioPackage` (Audios fetch + `FindAudio` filter + audio description parse) → `notion.BuildAudioProperties` → `notion.Client.UpdatePage`
 
 `internal/api` orchestrates: each webhook handler decodes the Notion payload, extracts IDs via shared `extractAlbumID` / `extractAudioIDs` helpers, calls the appropriate fanjiao service, maps to Notion properties (full or `notion.Subset`-filtered), and PATCHes the page.
 
@@ -95,11 +95,12 @@ All require `YURI-API-KEY` header or `api_key` query when `API_KEY` is set in en
 │   │   └── payload.go     # Notion webhook payload structs
 │   ├── config/            # env-var loader (fail-fast on missing required)
 │   ├── fanjiao/           # Fanjiao API client + service + parsers
-│   │   ├── client.go      # FetchAlbum / FetchCV / FetchAudio + sign
+│   │   ├── client.go      # FetchAlbum / FetchCV / FetchAudios + sign
 │   │   ├── types.go       # Album / CV / Audio + envelope[T]
 │   │   ├── service.go     # FetchAlbumPackage / FetchAudioPackage
 │   │   ├── description.go # ParseDescription (album)
 │   │   ├── audio_description.go  # ParseAudioDescription (audio)
+│   │   ├── audio.go       # FindAudio helper
 │   │   └── description_test.go
 │   ├── notion/            # Notion API client + property builders
 │   │   ├── client.go      # Client, UpdatePage

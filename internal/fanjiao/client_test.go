@@ -193,17 +193,15 @@ func TestFetchCV_Success(t *testing.T) {
 	}
 }
 
-// ── FetchAudio: 服务端按 audio_id 过滤, audios_list 只回一条 ──────────
+// ── FetchAudios: 又是另一种 query 形状 ───────────────────────────────
 
-func TestFetchAudio_Success(t *testing.T) {
-	// 服务端按 audio_id 过滤, 我们只关心 audios_list[0].
+func TestFetchAudios_Success(t *testing.T) {
 	const respJSON = `{
 		"code": 0,
 		"data": {
-			"name": "观柳",
-			"cover": "https://x.com/album_cover.png",
 			"audios_list": [
-				{"audio_id": 119222, "name": "原创配乐《问情》", "play": 4150, "cover": "https://x.com/audio_cover.png", "square": "https://x.com/audio_square.png"}
+				{"audio_id": 1, "name": "track1", "play": 100},
+				{"audio_id": 2, "name": "track2", "play": 200}
 			]
 		}
 	}`
@@ -215,35 +213,15 @@ func TestFetchAudio_Success(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	c := newTestClient(srv.URL)
-	audio, err := c.FetchAudio(context.Background(), "111621", "119222")
+	audios, err := c.FetchAudios(context.Background(), "12345")
 	if err != nil {
-		t.Fatalf("FetchAudio: %v", err)
+		t.Fatalf("FetchAudios: %v", err)
 	}
-	if audio.AudioID != 119222 || audio.Name != "原创配乐《问情》" {
-		t.Errorf("audio = %#v", audio)
+	if len(audios) != 2 || audios[1].AudioID != 2 {
+		t.Errorf("audios = %#v", audios)
 	}
-	if audio.CoverSquare != "https://x.com/audio_square.png" {
-		t.Errorf("CoverSquare = %q, want square URL", audio.CoverSquare)
-	}
-	if got, want := gotReq.URL.RawQuery, "album_id=111621&audio_id=119222"; got != want {
+	if got, want := gotReq.URL.RawQuery, "album_id=12345"; got != want {
 		t.Errorf("query = %q, want %q", got, want)
-	}
-}
-
-// 服务端按 audio_id 找不到时, audios_list 为空 → 我们映射为 error 而不是 (nil, nil).
-func TestFetchAudio_NotFound(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, `{"code":0,"data":{"audios_list":[]}}`)
-	}))
-	t.Cleanup(srv.Close)
-
-	c := newTestClient(srv.URL)
-	_, err := c.FetchAudio(context.Background(), "111621", "999999")
-	if err == nil {
-		t.Fatal("want not-found error, got nil")
-	}
-	if !strings.Contains(err.Error(), "not found") {
-		t.Errorf("err = %q, want substring 'not found'", err.Error())
 	}
 }
 

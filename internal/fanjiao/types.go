@@ -39,6 +39,10 @@ type CV struct {
 	CVType   int    `json:"cv_type"` // cv_type == 1, 主役; 2, 协役
 }
 
+type AudioList struct {
+	Audios []Audio `json:"audios_list"`
+}
+
 type Audio struct {
 	AudioID     int       `json:"audio_id"`
 	Name        string    `json:"name"`
@@ -48,15 +52,6 @@ type Audio struct {
 	PublishDate time.Time `json:"publish_date"`
 	Play        int       `json:"play"`
 	Subtitle    string    `json:"subtitle"`
-}
-
-// audioData 是 /audio/web/data 接口 data 字段的形状——服务端响应是整张专辑结构,
-// 但 audios_list 已按 audio_id 过滤到目标那一集, 我们只声明 audios_list,
-// 其余 album 级字段 (name/cover/...) 用不上, encoding/json 自动忽略.
-//
-// 小写包私有: 纯 wire 中间型, 不该泄露到包外 (参 CVList 的角色).
-type audioData struct {
-	AudiosList []Audio `json:"audios_list"`
 }
 
 // IsMain 是否主役（把业务语义包一层，调用方不用记 1/2 的含义）。

@@ -69,23 +69,18 @@ func (c *Client) FetchCV(ctx context.Context, albumID string) ([]CV, error) {
 	return env.Data.CVs, nil
 }
 
-// FetchAudio 调用 /audio/web/data 接口一次拿到指定单集数据.
-// 相比老接口"FetchAudios(albumID) → FindAudio(audioID)"两步走, 服务端直接按
-// audio_id 过滤, 省一次往返 + 一次本地遍历.
-func (c *Client) FetchAudio(ctx context.Context, albumID, audioID string) (*Audio, error) {
-	query := fmt.Sprintf("album_id=%s&audio_id=%s", albumID, audioID)
+// FetchAudio 获取歌曲数据
+func (c *Client) FetchAudios(ctx context.Context, albumID string) ([]Audio, error) {
+	query := fmt.Sprintf("album_id=%s", albumID)
 
-	var env envelope[audioData]
+	var env envelope[AudioList]
 	if err := c.fetch(ctx, c.audioURL, query, &env); err != nil {
 		return nil, err
 	}
 	if env.Code != 0 {
 		return nil, fmt.Errorf("fanjiao audio code=%d message=%q", env.Code, env.Message)
 	}
-	if len(env.Data.AudiosList) == 0 {
-		return nil, fmt.Errorf("audio %s not found in album %s", audioID, albumID)
-	}
-	return &env.Data.AudiosList[0], nil
+	return env.Data.Audios, nil
 }
 
 // sign 生成 Fanjiao 约定的请求签名：md5(query + salt) 的 32 位小写 hex。
