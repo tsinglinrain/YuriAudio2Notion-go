@@ -52,18 +52,21 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /", s.handleIndex)
 	mux.HandleFunc("GET /health", s.handleHealth)
 
-	// 鉴权 webhook——用 chain 把多个中间件叠起来
+	// authOnly: 只鉴权——给 webhook-debug 这种不发出站请求的 echo handler 用.
+	// webhook: 鉴权 + DecoupleContext——所有要调 fanjiao / Notion 的 handler 都套上,
+	// 避免 Notion 按钮 ~10s 超时关连接时把出站请求一并 cancel (详见 DecoupleContext 注释).
 	authOnly := chain(VerifyAPIKey(s.cfg.APIKey))
+	webhook := chain(VerifyAPIKey(s.cfg.APIKey), DecoupleContext(2*time.Minute))
 	mux.Handle("POST /webhook-album",
-		authOnly(http.HandlerFunc(s.handleAlbum)))
+		webhook(http.HandlerFunc(s.handleAlbum)))
 	mux.Handle("POST /webhook-album-update",
-		authOnly(http.HandlerFunc(s.handleAlbumUpdate)))
+		webhook(http.HandlerFunc(s.handleAlbumUpdate)))
+	mux.Handle("POST /webhook-audio",
+		webhook(http.HandlerFunc(s.handleAudio)))
+	mux.Handle("POST /webhook-audio-update",
+		webhook(http.HandlerFunc(s.handleAudioUpdate)))
 	mux.Handle("POST /webhook-debug",
 		authOnly(http.HandlerFunc(s.handleDebug)))
-	mux.Handle("POST /webhook-audio",
-		authOnly(http.HandlerFunc(s.handleAudio)))
-	mux.Handle("POST /webhook-audio-update",
-		authOnly(http.HandlerFunc(s.handleAudioUpdate)))
 	// 最外层包一条访问日志中间件——所有路径都记
 	return LogRequests()(mux)
 }
@@ -99,12 +102,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 //  2. 调用 fanjiao service 并发拉 Album + CV + 跑 description 解析
 //  3. 映射成 Notion properties，PATCH 回 Notion 页面
 func (s *Server) handleAlbum(w http.ResponseWriter, r *http.Request) {
-	// 出站 ctx 与入站解耦: Notion 按钮 ~10s 就放弃, 不能让它关连接时把我们到 fanjiao /
-	// Notion 的请求一起 cancel 掉. WithoutCancel 保留 ctx 里的 values (slog trace 等),
-	// 屏蔽 cancel 信号; 再套自己的 2 分钟超时兜底.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Minute)
-	defer cancel()
-
+	ctx := r.Context() // 已被 DecoupleContext 中间件替换为"无 cancel + 2 分钟超时"派生 ctx
 	payload, ok := decodeWebhookPayload(w, r)
 	if !ok {
 		return
@@ -122,9 +120,7 @@ func (s *Server) handleAlbum(w http.ResponseWriter, r *http.Request) {
 	pkg, err := s.fjService.FetchAlbumPackage(ctx, albumID)
 	if err != nil {
 		slog.ErrorContext(ctx, "fetch fanjiao", "err", err)
-		writeJSON(w, http.StatusBadGateway, map[string]string{
-			"status": "error", "message": "failed to fetch fanjiao data",
-		})
+		writeError(w, http.StatusBadGateway, "failed to fetch fanjiao data")
 		return
 	}
 
@@ -135,9 +131,7 @@ func (s *Server) handleAlbum(w http.ResponseWriter, r *http.Request) {
 	props := notion.BuildAlbumProperties(pkg, covers)
 	if err := s.notion.UpdatePage(ctx, pageID, props, "🎧"); err != nil {
 		slog.ErrorContext(ctx, "update notion", "err", err)
-		writeJSON(w, http.StatusBadGateway, map[string]string{
-			"status": "error", "message": "failed to update notion page",
-		})
+		writeError(w, http.StatusBadGateway, "failed to update notion page")
 		return
 	}
 
@@ -152,10 +146,7 @@ func (s *Server) handleAlbum(w http.ResponseWriter, r *http.Request) {
 // 与 /webhook-album 的唯一区别：只更新 payload 里 Update_selection 勾选的那些字段。
 // 适用场景：专辑数据已经存在，只想刷新某几个字段（例如只刷新"播放"和"Tags"）。
 func (s *Server) handleAlbumUpdate(w http.ResponseWriter, r *http.Request) {
-	// 见 handleAlbum 注释——同样的入/出站 ctx 解耦.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Minute)
-	defer cancel()
-
+	ctx := r.Context() // DecoupleContext 中间件已替换
 	payload, ok := decodeWebhookPayload(w, r)
 	if !ok {
 		return
@@ -183,9 +174,7 @@ func (s *Server) handleAlbumUpdate(w http.ResponseWriter, r *http.Request) {
 	pkg, err := s.fjService.FetchAlbumPackage(ctx, albumID)
 	if err != nil {
 		slog.ErrorContext(ctx, "fetch fanjiao", "err", err)
-		writeJSON(w, http.StatusBadGateway, map[string]string{
-			"status": "error", "message": "failed to fetch fanjiao data",
-		})
+		writeError(w, http.StatusBadGateway, "failed to fetch fanjiao data")
 		return
 	}
 
@@ -212,9 +201,7 @@ func (s *Server) handleAlbumUpdate(w http.ResponseWriter, r *http.Request) {
 
 	if err := s.notion.UpdatePage(ctx, pageID, partial, "🎧"); err != nil {
 		slog.ErrorContext(ctx, "update notion", "err", err)
-		writeJSON(w, http.StatusBadGateway, map[string]string{
-			"status": "error", "message": "failed to update notion page",
-		})
+		writeError(w, http.StatusBadGateway, "failed to update notion page")
 		return
 	}
 
@@ -238,9 +225,7 @@ func (s *Server) handleDebug(w http.ResponseWriter, r *http.Request) {
 	var payload any
 	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 		slog.ErrorContext(ctx, "decode webhook body", "err", err)
-		writeJSON(w, http.StatusBadRequest, map[string]string{
-			"status": "error", "message": "invalid JSON body",
-		})
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
 	// 核心：把完整 payload 打进日志——按按钮的人看不到响应，但能通过日志看
@@ -260,10 +245,7 @@ func (s *Server) handleDebug(w http.ResponseWriter, r *http.Request) {
 //  2. 调用 fanjiao service 并发拉 Audio
 //  3. 映射成 Notion properties，PATCH 回 Notion 页面
 func (s *Server) handleAudio(w http.ResponseWriter, r *http.Request) {
-	// 见 handleAlbum 注释——同样的入/出站 ctx 解耦.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Minute)
-	defer cancel()
-
+	ctx := r.Context() // DecoupleContext 中间件已替换
 	payload, ok := decodeWebhookPayload(w, r)
 	if !ok {
 		return
@@ -277,13 +259,11 @@ func (s *Server) handleAudio(w http.ResponseWriter, r *http.Request) {
 	slog.InfoContext(ctx, "webhook-audio accepted",
 		"page_id", pageID, "album_id", albumID, "audio_id", audioID)
 
-	// 1. 拉饭角
+	// 1. 拉 fanjiao
 	pkg, err := s.fjService.FetchAudioPackage(ctx, albumID, audioID)
 	if err != nil {
 		slog.ErrorContext(ctx, "fetch fanjiao audio", "err", err)
-		writeJSON(w, http.StatusBadGateway, map[string]string{
-			"status": "error", "message": "failed to fetch fanjiao audio data",
-		})
+		writeError(w, http.StatusBadGateway, "failed to fetch fanjiao audio data")
 		return
 	}
 
@@ -294,9 +274,7 @@ func (s *Server) handleAudio(w http.ResponseWriter, r *http.Request) {
 	props := notion.BuildAudioProperties(pkg, coverID)
 	if err := s.notion.UpdatePage(ctx, pageID, props, "🎵"); err != nil {
 		slog.ErrorContext(ctx, "update notion", "err", err)
-		writeJSON(w, http.StatusBadGateway, map[string]string{
-			"status": "error", "message": "failed to update notion page",
-		})
+		writeError(w, http.StatusBadGateway, "failed to update notion page")
 		return
 	}
 
@@ -311,10 +289,7 @@ func (s *Server) handleAudio(w http.ResponseWriter, r *http.Request) {
 // 与 /webhook-audio 的唯一区别：只更新 payload 里 UpdateAudioSelection 勾选的那些字段。
 // 适用场景：歌曲数据已经存在，只想刷新某几个字段（例如只刷新"播放"和"演唱"）。
 func (s *Server) handleAudioUpdate(w http.ResponseWriter, r *http.Request) {
-	// 见 handleAlbum 注释——同样的入/出站 ctx 解耦.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Minute)
-	defer cancel()
-
+	ctx := r.Context() // DecoupleContext 中间件已替换
 	payload, ok := decodeWebhookPayload(w, r)
 	if !ok {
 		return
@@ -343,9 +318,7 @@ func (s *Server) handleAudioUpdate(w http.ResponseWriter, r *http.Request) {
 	pkg, err := s.fjService.FetchAudioPackage(ctx, albumID, audioID)
 	if err != nil {
 		slog.ErrorContext(ctx, "fetch fanjiao audio", "err", err)
-		writeJSON(w, http.StatusBadGateway, map[string]string{
-			"status": "error", "message": "failed to fetch fanjiao audio data",
-		})
+		writeError(w, http.StatusBadGateway, "failed to fetch fanjiao audio data")
 		return
 	}
 
@@ -373,9 +346,7 @@ func (s *Server) handleAudioUpdate(w http.ResponseWriter, r *http.Request) {
 	// 3. 写 Notion
 	if err := s.notion.UpdatePage(ctx, pageID, partial, "🎵"); err != nil {
 		slog.ErrorContext(ctx, "update notion", "err", err)
-		writeJSON(w, http.StatusBadGateway, map[string]string{
-			"status": "error", "message": "failed to update notion page",
-		})
+		writeError(w, http.StatusBadGateway, "failed to update notion page")
 		return
 	}
 
@@ -407,21 +378,26 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// writeError 是错误响应的快捷封装: 统一 {"status":"error", "message": msg} 形状.
+// 改字段名/加字段时只动一处, 也防止散落各处时拼错 "stauts"/"messages" 之类的低级错.
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{
+		"status":  "error",
+		"message": msg,
+	})
+}
+
 // decodeWebhookPayload 是所有 data-source webhook handler 的公共前置：
 // 解 body + 校验 pageID 非空。失败时直接写 400，调用方拿到 ok=false 就 return。
 func decodeWebhookPayload(w http.ResponseWriter, r *http.Request) (DataSourceWebhook, bool) {
 	var payload DataSourceWebhook
 	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 		slog.ErrorContext(r.Context(), "decode webhook body", "err", err)
-		writeJSON(w, http.StatusBadRequest, map[string]string{
-			"status": "error", "message": "invalid JSON body",
-		})
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return payload, false
 	}
 	if payload.Data.ID == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{
-			"status": "error", "message": "missing page id in payload",
-		})
+		writeError(w, http.StatusBadRequest, "missing page id in payload")
 		return payload, false
 	}
 	return payload, true
@@ -431,9 +407,7 @@ func decodeWebhookPayload(w http.ResponseWriter, r *http.Request) (DataSourceWeb
 // 未填时回 400——专辑类 handler 共用。
 func extractAlbumID(w http.ResponseWriter, payload DataSourceWebhook) (string, bool) {
 	if payload.Data.Properties.FanjiaoAlbumID.Number == nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{
-			"status": "error", "message": "missing FanjiaoAlbumID in properties",
-		})
+		writeError(w, http.StatusBadRequest, "missing FanjiaoAlbumID in properties")
 		return "", false
 	}
 	return strconv.Itoa(*payload.Data.Properties.FanjiaoAlbumID.Number), true
@@ -522,25 +496,19 @@ func makeStringSet(xs []string) map[string]bool {
 func extractAudioIDs(w http.ResponseWriter, payload DataSourceWebhook) (albumID, audioID string, ok bool) {
 	audioURL := payload.Data.Properties.AudioURL.URL
 	if audioURL == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{
-			"status": "error", "message": "missing Audio_URL in properties",
-		})
+		writeError(w, http.StatusBadRequest, "missing Audio_URL in properties")
 		return "", "", false
 	}
 	u, err := url.Parse(audioURL)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{
-			"status": "error", "message": "invalid Audio_URL format",
-		})
+		writeError(w, http.StatusBadRequest, "invalid Audio_URL format")
 		return "", "", false
 	}
 	q := u.Query()
 	albumID = q.Get("album_id")
 	audioID = q.Get("audio_id")
 	if albumID == "" || audioID == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{
-			"status": "error", "message": "Audio_URL missing album_id or audio_id query",
-		})
+		writeError(w, http.StatusBadRequest, "Audio_URL missing album_id or audio_id query")
 		return "", "", false
 	}
 	return albumID, audioID, true
