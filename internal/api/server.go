@@ -511,5 +511,17 @@ func extractAudioIDs(w http.ResponseWriter, payload DataSourceWebhook) (albumID,
 		writeError(w, http.StatusBadRequest, "Audio_URL missing album_id or audio_id query")
 		return "", "", false
 	}
+	// 早校验数字: 用户填错 URL 是 400, 不是 502.
+	// album_id 走 fanjiao 接口的 URL query, 非数字也能发出去但 Fanjiao 会回错,
+	// handler 把它包成"failed to fetch fanjiao"→502, 把 client 错误怪到上游. 在入口拦掉.
+	// audio_id 在 service 层会被 strconv.Atoi, 错误也会被同样误判. 一起在这拦.
+	if _, err := strconv.Atoi(albumID); err != nil {
+		writeError(w, http.StatusBadRequest, "Audio_URL album_id must be numeric")
+		return "", "", false
+	}
+	if _, err := strconv.Atoi(audioID); err != nil {
+		writeError(w, http.StatusBadRequest, "Audio_URL audio_id must be numeric")
+		return "", "", false
+	}
 	return albumID, audioID, true
 }
