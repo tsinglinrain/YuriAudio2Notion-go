@@ -19,7 +19,7 @@ The Python source remains the **behavioral reference** — endpoints, env-var co
 
 The user is **learning Go by doing** while building this rewrite. Conventions:
 
-1. **Default to writing complete Go code**, then explaining design choices. (Early in the project the user typed code themselves; they have since shifted to "write the code, I'll read and understand"—Python ports excepted, where Go-idiomatic structure is preferred.)
+1. **Write complete Go code**, then explain the design choices — the user reads the code to learn from it. When porting from Python, write Go-idiomatic structure rather than a line-by-line translation.
 2. **Maintain `./learning.md`.** When teaching a concept, diagnosing a mistake, or making a Go-specific design decision, append to the appropriate section (e.g. *基础语法*, *类型系统与面向对象*, *并发*, *HTTP 服务端*, *JSON & struct tags*, *测试*). Keep entries short: the rule + a code example + Python contrast where useful.
 3. **Edit `CLAUDE.md`, `learning.md`, `README.md`, `.gitignore`, and other meta files freely** — those are not "the code".
 4. **Don't suggest GOPROXY mirrors** — user has good network and finds the suggestion noisy.
@@ -66,9 +66,9 @@ All require `YURI-API-KEY` header or `api_key` query when `API_KEY` is set in en
 - **Fanjiao request signature**: `md5(query_params + FANJIAO_SALT)` sent as the `signature` header (`internal/fanjiao/client.go`).
 - **Env-var names** exactly as in `.env.template`: `FANJIAO_SALT`, `FANJIAO_BASE_URL`, `FANJIAO_CV_BASE_URL`, `FANJIAO_AUDIO_BASE_URL`, `NOTION_TOKEN`, `API_KEY`, `ENV`, `PORT`.
 - **Notion field names** exactly as the live Notion database (`internal/notionfields/album.go` + `audio.go`).
-- **Description parsing rules** mirror `app/core/description_parser.py` and `description_audio_parser.py`.
+- **Description parsing rules** mirror `app/services/description_album_parser.py` and `app/services/description_audio_parser.py`.
 
-**Diverged on purpose**: webhook 路由从 Python 的 `/webhook-data-source*` / `/webhook-song*` / `/webhook-data-source-debug` 改名为 `/webhook-album*` / `/webhook-audio*` / `/webhook-debug`——Python 借了 Notion UI 的 "data source" 术语,实际语义是同步 album;"song" 又跟 Go 侧 `fanjiao.Audio` 类型不一致;debug 端点是通用 payload echo,跟 album 也没关系。Notion 按钮里配的 URL 也要同步更新一次。
+Webhook 路由名 (`/webhook-album*` / `/webhook-audio*` / `/webhook-debug`) 与 Python 一致; Notion 按钮里配置的 URL 也用这些名字。
 
 ## Repository layout
 
@@ -86,7 +86,7 @@ All require `YURI-API-KEY` header or `api_key` query when `API_KEY` is set in en
 │   ├── server/            # main HTTP server entrypoint (graceful shutdown)
 │   ├── probe/             # CLI smoke test for fanjiao.Client (album/CV/audios)
 │   ├── audio_probe/       # CLI smoke test for audio fetch
-│   ├── sync_prob/         # end-to-end smoke: fetch fanjiao → write Notion
+│   ├── sync_probe/        # end-to-end smoke: fetch fanjiao → write Notion
 │   └── simulate/          # 模拟 Notion 按钮点击，POST JSON 到本地 webhook
 ├── internal/
 │   ├── api/               # HTTP server
@@ -101,12 +101,16 @@ All require `YURI-API-KEY` header or `api_key` query when `API_KEY` is set in en
 │   │   ├── description.go # ParseDescription (album)
 │   │   ├── audio_description.go  # ParseAudioDescription (audio)
 │   │   ├── audio.go       # FindAudio helper
-│   │   └── description_test.go
+│   │   ├── update_frequency.go
+│   │   └── *_test.go      # description / audio_description / client / update_frequency
 │   ├── notion/            # Notion API client + property builders
 │   │   ├── client.go      # Client, UpdatePage
+│   │   ├── file_upload.go # CreateFileUpload / WaitForFileUpload / UploadFileFromURL
+│   │   ├── cover_cache.go # CoverCache (canonical_url → file_upload_id)
 │   │   ├── property.go    # Title / RichText / Number / Select / MultiSelect / ...
 │   │   ├── album.go       # BuildAlbumProperties + Subset
-│   │   └── audio.go       # BuildAudioProperties
+│   │   ├── audio.go       # BuildAudioProperties
+│   │   └── *_test.go      # builder / client / cover_cache / property
 │   └── notionfields/      # typed string constants (AlbumField, AudioField)
 └── YuriAudio2Notion/      # Python reference implementation (do not modify)
 ```
@@ -123,7 +127,7 @@ staticcheck ./...                       # optional, third-party
 # Run
 go run ./cmd/server                     # webhook server on :PORT
 go run ./cmd/probe <album_id>           # Fanjiao album+CV probe
-go run ./cmd/sync_prob <album_id> <page_id>   # end-to-end probe
+go run ./cmd/sync_probe <album_id> <page_id>  # end-to-end probe
 go run ./cmd/simulate <endpoint> <json_file> # simulate Notion button click
 
 # Test
@@ -160,11 +164,6 @@ go run ./cmd/server
 
 Go's `http.DefaultTransport` reads `HTTPS_PROXY` automatically — no code change needed.
 
-## Known gaps
-
-- **Tests**: only `internal/fanjiao/description_test.go` exists. `audio_description.go` and the Notion property builders have no unit tests yet.
-- **Audio URL field validation**: only checks for empty `album_id` / `audio_id` query params; doesn't verify they're numeric.
-
 ## Cover image uploads
 
 Implemented via Notion's `external_url` mode (`internal/notion/file_upload.go`) — Notion fetches the image directly from the source URL, the Go service does **not** download or relay bytes:
@@ -175,7 +174,7 @@ Implemented via Notion's `external_url` mode (`internal/notion/file_upload.go`) 
 
 `Client.UploadFileFromURL(ctx, srcURL, baseName)` is the lower-level one-shot — detects ext via magic-byte sniff (`http.DetectContentType` on first 512 bytes), creates the upload, waits for completion, returns the ID.
 
-**Why `external_url` over `single_part`**: For URL-sourced images (Fanjiao CDN), letting Notion pull saves a download/relay round-trip. The Go side just polls — no multipart/form-data plumbing. Mirrors `app/core/image_upload.py` in the Python reference.
+**Why `external_url` over `single_part`**: For URL-sourced images (Fanjiao CDN), letting Notion pull saves a download/relay round-trip. The Go side just polls — no multipart/form-data plumbing. Mirrors `app/clients/image_upload.py` in the Python reference.
 
 ### Cover cache (`internal/notion/cover_cache.go`)
 
