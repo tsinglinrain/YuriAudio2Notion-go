@@ -20,7 +20,7 @@ CLAUDE.md 是权威详细文档; 本 SKILL.md 是高频规则速查 + 反模式�
 - Fanjiao 签名: `md5(query_params + FANJIAO_SALT)` → `signature` header
 - Notion 字段名常量 (与 live database 对齐, 见 `internal/notionfields/`)
 
-(webhook 路由名**有意**和 Python 分歧: `/webhook-album*` `/webhook-audio*` `/webhook-debug` 而非 `/webhook-data-source*` `/webhook-song*` `/webhook-data-source-debug`——Python 借了 Notion UI 术语, 不够准确;debug 是通用 echo 端点,不属于 album。)
+- webhook 路由名: `/webhook-album*` `/webhook-audio*` `/webhook-debug` (与 Python 一致)
 
 **内部实现按 Go 写**:
 | 不要 (Python 式) | 要 (Go 式) |

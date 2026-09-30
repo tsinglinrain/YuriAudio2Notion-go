@@ -6,7 +6,22 @@
       "Bash(go test *)",
       "Bash(git show *)",
       "Read(//tmp/**)",
-      "Bash(git *)"
+      "Bash(git *)",
+      "Skill(update-config)",
+      "Bash(gofmt -v)",
+      "Bash(goimports -h)",
+      "Bash(go install *)",
+      "Bash(winget list *)",
+      "Bash(where jq.exe)",
+      "Bash(python -c \"import json; print\\('python ok'\\)\")",
+      "Bash([[ -f \"$f\" ]])",
+      "Bash(python -c \"import sys,json; d=json.load\\(sys.stdin\\); print\\(d.get\\('tool_input',{}\\).get\\('file_path'\\) or d.get\\('tool_response',{}\\).get\\('filePath'\\) or ''\\)\")",
+      "Bash(python *)",
+      "Bash(go version *)",
+      "Bash(go tool *)",
+      "Bash(curl *)",
+      "Bash(go run *)",
+      "Bash(go mod *)"
     ]
   }
 }
