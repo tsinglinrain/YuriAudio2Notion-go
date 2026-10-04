@@ -1059,6 +1059,58 @@ stdlib 里大量例子：`sync.Map`、`bytes.Buffer`、`expvar.Map`。模式都�
 - **无状态组件**（如 `*notion.Client`、`*fanjiao.Client`）：方法只读 receiver 字段、内部用 `*http.Client`（自身并发安全）→ **不需要锁**。
 - **有状态组件**（如 `*CoverCache`、计数器、连接池）：方法读写共享字段 → **必须锁**。
 
+### `singleflight` —— 同 key 并发调用折叠成一次（2026-06-17）
+
+锁防的是"两个 goroutine 同时改一份内存"；`singleflight` 防的是"两个 goroutine
+都做同一件昂贵的外部活儿"。两个互不替代。
+
+`CoverCache.Upload` 的例子：
+
+```go
+type CoverCache struct {
+    mu      sync.RWMutex
+    entries map[string]string
+    // ...
+    sf singleflight.Group  // 按 canonical URL 去重
+}
+
+func (c *CoverCache) Upload(ctx context.Context, srcURL, baseName string) (string, error) {
+    canonical := canonicalizeURL(srcURL)
+
+    v, err, _ := c.sf.Do(canonical, func() (any, error) {
+        // 这里是"查缓存→失败则上传→写缓存"全套流程
+        // 同一时刻同 canonical 最多一个 goroutine 跑这个函数, 其他等结果
+        return c.uploadInternal(ctx, canonical, baseName)
+    })
+    if err != nil {
+        return "", err
+    }
+    return v.(string), nil
+}
+```
+
+`sf.Do(key, fn)` 的语义：
+
+- 同 key 第二次以上的调用，**不会真跑 fn**，等第一次跑完后拿同样的 (val, err)。
+- 不同 key 的调用，互不阻塞。
+- 返回 `(val any, err error, shared bool)`。`shared==true` 表示这次调用复用了别人的结果。
+
+为什么仅靠 mutex 不够：mutex 是"互斥访问内存"，但 `UploadFileFromURL` 是网络调用，
+不会读写 `entries`，套 mutex 只是把上传过程变成串行——同 key 的并发调用还是会**各发各的网络请求**，
+Notion 那边收到两次创建请求，产生两个 `file_upload_id`，第一个变孤儿。
+
+singleflight 直接让第二次调用根本不发请求，复用第一次的返回值。
+
+什么场景用：
+
+- **写穿型缓存**：缓存 miss 时去拉/算昂贵东西，担心同时多次拉。本项目的 cover 上传是典型。
+- **接口防抖**：上游 API 慢 + 同 query 高频并发（推荐系统、配置加载）。
+- **不适合写时序敏感的场景**：sf 不保证 fn 的执行时机或并发性，只保证"同 key 不会同时跑两次 fn"。
+
+跟 `sync.Once` 对比：`sync.Once` 是"整个进程生命周期只跑一次"；`singleflight` 是"同一时刻只跑一份，
+跑完了下次调用还会再跑"。第一次上传完后过 1 小时，第二次 Upload 又是新的一次 sf.Do，
+会进 fn（这次走 cache hit 快速返回）。
+
 ---
 
 ## HTTP 服务端
@@ -1266,6 +1318,51 @@ defer cancel()
 进阶玩法：直接 `202 Accepted` 立刻返回 + `go func() { ... }()` 异步跑。代价是按钮拿不到"业务失败"的反馈，只能看日志。
 
 Python 版没这问题——FastAPI 默认 worker 不会因为客户端断连就 cancel handler。Go 的 `net/http` 默认更严格，反映了语言对资源回收的态度差异。
+
+### 同一规则散在 4 个 handler → 中间件吸上去（2026-06-17）
+
+上面的 `context.WithoutCancel + WithTimeout` 三行原本贴在每个 webhook handler 顶部，
+有 4 份。补 webhook 时少抄一份就漏掉了，规则会"漂"。
+
+把它升级成中间件，规则集中到一处：
+
+```go
+// internal/api/middleware.go
+func DecoupleContext(timeout time.Duration) Middleware {
+    return func(next http.Handler) http.Handler {
+        return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+            ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), timeout)
+            defer cancel()
+            next.ServeHTTP(w, r.WithContext(ctx))  // 关键：替换 r 的 ctx
+        })
+    }
+}
+```
+
+挂在路由层：
+
+```go
+webhook := chain(VerifyAPIKey(s.cfg.APIKey), DecoupleContext(2*time.Minute))
+mux.Handle("POST /webhook-album", webhook(http.HandlerFunc(s.handleAlbum)))
+// ...
+```
+
+handler 里只剩 `ctx := r.Context()` 一行——下游`s.notion.UpdatePage(ctx, ...)`
+拿到的就是已被中间件替换过的派生 ctx，一路透传出去。
+
+要点：
+
+- **`r.WithContext(ctx)` 是 net/http 标准做法**，不会改原 `*Request`，返回带新 ctx 的浅拷贝。
+  middleware 用这个 idiom 装饰 ctx 是最常见的玩法之一（认证带 user info、tracing、超时…都靠它）。
+- **要给"有出站调用"的路由挂，纯本地 handler 不需要**。`/webhook-debug` 只 echo
+  payload 不调上游，给它套 2 分钟超时反而把语义弄糊涂——所以分了 `authOnly` 和
+  `webhook` 两条 chain。这是中间件粒度判断的好例子：不是越通用越好，要看路由实际需要。
+- **DRY 不只是省代码，更是规则集中**。下次想把超时从 2 分钟调成 1 分钟，或者加个
+  panic recovery，只动 `DecoupleContext` 一处；之前要把 4 个 handler 全抄一遍才不会漂。
+
+类似的同包小重复（错误响应 `map[string]string{"status":"error", "message": ...}` 散布了
+~10 处）也一并抽成 `writeError(w, status, msg)` 帮手——规则集中 + 拼错字段名（"stauts"
+之类）的隐患归零。判定标准是"规则散落在多处 vs 工具集中在一处"，不是简单的代码行数。
 
 ---
 
