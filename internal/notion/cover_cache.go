@@ -22,6 +22,8 @@ import (
 	"os"
 	"strings"
 	"sync"
+
+	"golang.org/x/sync/singleflight"
 )
 
 // CoverCache 是 url → file_upload_id 的并发安全持久化缓存.
@@ -30,6 +32,13 @@ type CoverCache struct {
 	entries map[string]string // canonicalURL → file_upload_id
 	path    string            // 持久化文件路径
 	client  *Client           // 用于 validate (RetrieveFileUpload) 和 fallback upload
+
+	// sf 按 canonical URL 折叠并发上传. 不加这条, 两个 goroutine 同时 Upload 同一张
+	// 图都会 cache miss → 都调 UploadFileFromURL → Notion 给出两个 file_upload_id,
+	// 缓存只留后写入的那个, 前一个**永久孤儿在 integration 存储里** (Notion 不允许
+	// integration 删 file_upload, 也不会自动 GC). 缓存设计本就是为了防止这种泄漏,
+	// 漏掉并发去重等于自废武功.
+	sf singleflight.Group
 }
 
 // NewCoverCache 构造 CoverCache: 加载现有 JSON 文件 (不存在时算空 cache).
@@ -65,33 +74,45 @@ func NewCoverCache(client *Client, path string) (*CoverCache, error) {
 // 缓存命中时不上传也就不需要 filename, baseName 被忽略.
 //
 // 失败时返回 ("", err); 调用方决定是否 best-effort 处理.
+//
+// 并发同 URL 安全: 全身用 c.sf.Do(canonical, ...) 包了一层, 同一时刻同一 URL 最多
+// 一个 goroutine 真跑函数体, 其它等待并共享结果——避免重复上传产生孤儿 file_upload_id.
+// 不同 URL 互不阻塞.
 func (c *CoverCache) Upload(ctx context.Context, srcURL, baseName string) (string, error) {
 	canonical := canonicalizeURL(srcURL)
 
-	// 1. cache hit?
-	if id, ok := c.Get(canonical); ok {
-		// 2. 校验 ID 仍然有效——避免用过期 ID 导致后面 PATCH 400
-		if fu, err := c.client.RetrieveFileUpload(ctx, id); err == nil && fu.Status == "uploaded" {
-			slog.DebugContext(ctx, "cover cache hit", "url", canonical, "id", id)
-			return id, nil
+	// singleflight.Do 的 fn 返回 any——这里固定 string. shared 标志我们用不上 (debug 时
+	// 可以观察"几次调用合并到一次"), _ 掉.
+	v, err, _ := c.sf.Do(canonical, func() (any, error) {
+		// 1. cache hit?
+		if id, ok := c.Get(canonical); ok {
+			// 2. 校验 ID 仍然有效——避免用过期 ID 导致后面 PATCH 400
+			if fu, err := c.client.RetrieveFileUpload(ctx, id); err == nil && fu.Status == "uploaded" {
+				slog.DebugContext(ctx, "cover cache hit", "url", canonical, "id", id)
+				return id, nil
+			}
+			// ID 失效了 (status != uploaded 或查询出错): 清缓存, 走真上传
+			slog.InfoContext(ctx, "cover cache entry invalidated, re-uploading",
+				"url", canonical, "stale_id", id)
+			_ = c.Delete(canonical) // best-effort, 失败也继续
 		}
-		// ID 失效了 (status != uploaded 或查询出错): 清缓存, 走真上传
-		slog.InfoContext(ctx, "cover cache entry invalidated, re-uploading",
-			"url", canonical, "stale_id", id)
-		_ = c.Delete(canonical) // best-effort, 失败也继续
-	}
 
-	// 3. 缓存 miss / 失效——真上传
-	id, err := c.client.UploadFileFromURL(ctx, canonical, baseName)
+		// 3. 缓存 miss / 失效——真上传
+		id, err := c.client.UploadFileFromURL(ctx, canonical, baseName)
+		if err != nil {
+			return "", err
+		}
+
+		// 4. 写缓存——失败时 warn 但不影响返回 (cache 是性能优化, 不是关键路径)
+		if err := c.Set(canonical, id); err != nil {
+			slog.WarnContext(ctx, "save cover cache failed", "err", err)
+		}
+		return id, nil
+	})
 	if err != nil {
 		return "", err
 	}
-
-	// 4. 写缓存——失败时 warn 但不影响返回 (cache 是性能优化, 不是关键路径)
-	if err := c.Set(canonical, id); err != nil {
-		slog.WarnContext(ctx, "save cover cache failed", "err", err)
-	}
-	return id, nil
+	return v.(string), nil
 }
 
 // Get 查缓存. 第二个返回值是常见的 (T, ok bool) 模式——见 learning.md 分层与职责.
