@@ -1,12 +1,17 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
 
 	"github.com/tsinglinrain/yuriaudio2notion-go/internal/config"
 	"github.com/tsinglinrain/yuriaudio2notion-go/internal/fanjiao"
@@ -105,12 +110,26 @@ func decodeBody(t *testing.T, rr *httptest.ResponseRecorder) map[string]any {
 	return m
 }
 
-// ── VerifyAPIKey middleware ─────────────────────────────────────────────────
+// ── Middlewares ───────────────────────────────────────────────────────────
+
+// TestMain 在本包所有测试之前跑一次。gin 默认 debug 模式会往 stdout 打路由表和警告,
+// 测试输出会很吵——切到 TestMode 静音. 模式是全局变量, 设一次就够.
+func TestMain(m *testing.M) {
+	gin.SetMode(gin.TestMode)
+	os.Exit(m.Run())
+}
+
+// newMiddlewareEngine 起一个只挂指定中间件 + 一个终点 handler 的迷你 gin 引擎,
+// 用来单独测中间件——不需要真实路由和依赖. 对照 stdlib 版直接 mw(okHandler).
+func newMiddlewareEngine(final gin.HandlerFunc, mws ...gin.HandlerFunc) *gin.Engine {
+	r := gin.New()
+	r.Use(mws...)
+	r.GET("/test", final)
+	return r
+}
 
 func TestVerifyAPIKey(t *testing.T) {
-	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, "ok")
-	})
+	ok := func(c *gin.Context) { c.String(http.StatusOK, "ok") }
 
 	tests := []struct {
 		name        string
@@ -129,8 +148,7 @@ func TestVerifyAPIKey(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			mw := VerifyAPIKey(tt.expectedKey)
-			h := mw(okHandler)
+			h := newMiddlewareEngine(ok, VerifyAPIKey(tt.expectedKey))
 
 			req := httptest.NewRequest(http.MethodGet, "/test", nil)
 			if tt.header != "" {
@@ -148,6 +166,84 @@ func TestVerifyAPIKey(t *testing.T) {
 			}
 			if !strings.Contains(rr.Body.String(), tt.wantBody) {
 				t.Errorf("body = %q, want substring %q", rr.Body.String(), tt.wantBody)
+			}
+		})
+	}
+}
+
+// TestRecover: handler panic → JSON 500, 而不是断开连接.
+func TestRecover(t *testing.T) {
+	boom := func(c *gin.Context) { panic("boom") }
+	h := newMiddlewareEngine(boom, Recover())
+
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/test", nil))
+
+	if rr.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", rr.Code)
+	}
+	body := decodeBody(t, rr)
+	if body["status"] != "error" {
+		t.Errorf("status field = %v, want error", body["status"])
+	}
+}
+
+// TestDecoupleContext: 入站 ctx 已被 cancel (模拟 Notion 断开连接), 下游拿到的 ctx
+// 仍应未取消且带 deadline.
+func TestDecoupleContext(t *testing.T) {
+	var (
+		gotErr      error
+		hasDeadline bool
+	)
+	probe := func(c *gin.Context) {
+		ctx := c.Request.Context()
+		gotErr = ctx.Err()
+		_, hasDeadline = ctx.Deadline()
+		c.Status(http.StatusNoContent)
+	}
+	h := newMiddlewareEngine(probe, DecoupleContext(time.Minute))
+
+	parent, cancel := context.WithCancel(context.Background())
+	cancel() // 入站 ctx 一开始就是 canceled
+	req := httptest.NewRequest(http.MethodGet, "/test", nil).WithContext(parent)
+
+	h.ServeHTTP(httptest.NewRecorder(), req)
+
+	if gotErr != nil {
+		t.Errorf("downstream ctx.Err() = %v, want nil (cancel should be decoupled)", gotErr)
+	}
+	if !hasDeadline {
+		t.Error("downstream ctx has no deadline, want one from DecoupleContext")
+	}
+}
+
+// ── Routing behaviour (404 / 405) ──────────────────────────────────────────
+
+func TestRouting_NotFoundAndMethodNotAllowed(t *testing.T) {
+	h := newTestHandler(t)
+
+	tests := []struct {
+		name       string
+		method     string
+		path       string
+		wantStatus int
+	}{
+		{"unknown path", http.MethodGet, "/nope", http.StatusNotFound},
+		{"wrong method on webhook", http.MethodGet, "/webhook-album", http.StatusMethodNotAllowed},
+		{"wrong method on health", http.MethodPost, "/health", http.StatusMethodNotAllowed},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, httptest.NewRequest(tt.method, tt.path, nil))
+
+			if rr.Code != tt.wantStatus {
+				t.Fatalf("status = %d, want %d", rr.Code, tt.wantStatus)
+			}
+			// 404 / 405 也应是统一 JSON 错误形状
+			if body := decodeBody(t, rr); body["status"] != "error" {
+				t.Errorf("status field = %v, want error", body["status"])
 			}
 		})
 	}
@@ -398,6 +494,11 @@ func TestHandleAudio_Errors(t *testing.T) {
 			"missing query params",
 			`{"data":{"id":"page-1","properties":{"Audio_URL":{"url":"https://example.com/play"}}}}`,
 			http.StatusBadRequest, "missing album_id or audio_id",
+		},
+		{
+			"non-numeric audio_id",
+			`{"data":{"id":"page-1","properties":{"Audio_URL":{"url":"https://example.com/play?album_id=42&audio_id=abc"}}}}`,
+			http.StatusBadRequest, "audio_id must be numeric",
 		},
 		{
 			"missing audio_id only",

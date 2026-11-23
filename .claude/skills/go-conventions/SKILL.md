@@ -1,6 +1,6 @@
 ---
 name: go-conventions
-description: 本项目 Go 代码规约——idiomatic Go 优先于 Python parity；error 处理用显式 if err != nil + fmt.Errorf %w；HTTP 用 stdlib (不引 chi/gin)；测试用表驱动 + httptest；新增 Go 概念/诊断 Go bug/做 idiomatic 决策时追加 learning.md；禁止建议 GOPROXY 国内镜像。写或编辑任何 *.go 文件、从 ./YuriAudio2Notion/ 移植逻辑、做框架/库选型时使用。
+description: 本项目 Go 代码规约——idiomatic Go 优先于 Python parity；error 处理用显式 if err != nil + fmt.Errorf %w；HTTP: feat/gin 分支用 gin (学习用), main 用 stdlib；测试用表驱动 + httptest；新增 Go 概念/诊断 Go bug/做 idiomatic 决策时追加 learning.md；禁止建议 GOPROXY 国内镜像。写或编辑任何 *.go 文件、从 ./YuriAudio2Notion/ 移植逻辑、做框架/库选型时使用。
 user-invocable: false
 ---
 
@@ -32,7 +32,7 @@ CLAUDE.md 是权威详细文档; 本 SKILL.md 是高频规则速查 + 反模式�
 | 仿 `logging.getLogger` | `log/slog` (dev=text, prod=json) |
 | Pydantic 校验层 | struct + json tags + handler 内手检 |
 | `try/except` 异常流 | `if err != nil { return fmt.Errorf("场景: %w", err) }` |
-| FastAPI / chi / gin | stdlib `net/http` (本项目规模太小, 不引框架) |
+| FastAPI | `feat/gin` 分支: gin (用户为学习主动选择); `main`: stdlib `net/http` |
 | `notion-client` Python SDK | raw `net/http` (第三方 SDK pin 老 Notion-Version) |
 
 ## 2. 错误处理
@@ -108,3 +108,11 @@ CLAUDE.md 是权威详细文档; 本 SKILL.md 是高频规则速查 + 反模式�
 - [ ] 出现了新 Go 概念: `learning.md` 追加 (不积累)
 - [ ] `go build ./...` 通过
 - [ ] `go vet ./...` 干净
+
+## gin 分支 (`feat/gin`) 额外规则
+
+- handler / 中间件里取 ctx **一律** `c.Request.Context()`, 不把 `c` 直接当 ctx 传下游.
+- 改 ctx: `c.Request = c.Request.WithContext(ctx)` 再 `c.Next()`.
+- 错误响应走 `abortWithError(c, status, msg)`; `Abort*` 之后紧跟 `return`.
+- 解 body 用 `c.ShouldBindJSON` (不用 `c.BindJSON`——后者自动回纯文本 400, 响应形状不受控).
+- 测试: `TestMain` 里 `gin.SetMode(gin.TestMode)`; 单测中间件用 `gin.New()` + `r.Use(mw)` 迷你引擎.

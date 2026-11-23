@@ -1364,6 +1364,111 @@ handler 里只剩 `ctx := r.Context()` 一行——下游`s.notion.UpdatePage(ct
 ~10 处）也一并抽成 `writeError(w, status, msg)` 帮手——规则集中 + 拼错字段名（"stauts"
 之类）的隐患归零。判定标准是"规则散落在多处 vs 工具集中在一处"，不是简单的代码行数。
 
+### 要不要换 gin？——框架选型的判断依据（2026-11-23）
+
+结论：**本项目不换**。Go 1.22 起 `ServeMux` 原生支持 `"POST /webhook-album"` 这种 method+path
+模式和 `{id}` 路径参数——这曾是大家上 gin/chi 的头号理由，现在 stdlib 已经覆盖。
+
+| gin 带来的 | 本项目里的 stdlib 等价物 |
+|---|---|
+| `r.Group("/", auth, decouple)` | `chain(...)`，8 行 |
+| `c.JSON(code, gin.H{...})` | `writeJSON` / `writeError`，~10 行 |
+| `ShouldBindJSON` + `binding:"required"` | `decodeWebhookPayload` + 手写字段检查（错误文案更可控） |
+| `gin.Recovery()` | net/http 本身就会 recover handler panic（只是不回 JSON 500） |
+| 路由性能 | 无意义：瓶颈是 Fanjiao/Notion 网络 + 3s 轮询，QPS 以"每分钟几次"计 |
+
+什么时候 gin 才值得：几十上百个路由 + 大量路径参数、表单/查询参数校验很重、HTML 模板渲染、
+团队已有 gin 约定。
+
+**换 gin 最容易踩的坑：`*gin.Context` 不是 `r.Context()`**。`gin.Context` 实现了
+`context.Context`，但默认 `ContextWithFallback == false`——它的 `Done()`/`Value()` **不**
+转发到请求 ctx。如果把 `c` 直接传给 `fjService.FetchAlbumPackage(c, ...)`，
+`DecoupleContext` 设的 2 分钟超时和 slog 的 ctx values 全丢了，出站请求变成"无超时"。
+正确做法是一律传 `c.Request.Context()`，中间件里用 `c.Request = c.Request.WithContext(ctx)` 替换。
+
+Python 对照：类似 "Flask 够用为什么还要上 Django"——框架不是越重越好，看路由规模和需要的电池。
+
+> 后续：用户为了给以后更复杂的后端打基础，在 `feat/gin` 分支上把 `internal/api` 移植到了 gin
+> （学习目的，`main` 保持 stdlib）。移植笔记见下一节。
+
+### 阶段 2：gin 移植笔记（2026-11-23，`feat/gin` 分支）
+
+**1. 一切都还是 `http.Handler`。** `*gin.Engine` 实现了 `ServeHTTP`，所以 `main.go` 的
+`http.Server{Handler: server.Handler()}`、超时、优雅退出、测试里的 `h.ServeHTTP(rr, req)` 一行没改。
+框架只是 `http.Handler` 的一种实现——这是 Go Web 生态能互通（中间件、httptest）的根本原因。
+
+**2. handler 签名：`func(c *gin.Context)`。** `c` 一身兼两职：
+
+| stdlib | gin |
+|---|---|
+| `r.Header.Get("K")` | `c.GetHeader("K")` |
+| `r.URL.Query().Get("k")` | `c.Query("k")` |
+| `json.NewDecoder(r.Body).Decode(&v)` | `c.ShouldBindJSON(&v)`（解码 + `binding` 校验） |
+| `writeJSON(w, 200, v)` | `c.JSON(200, v)` |
+| `r.Context()` | `c.Request.Context()` ⚠️ 不是 `c` |
+
+**3. 中间件 = 切片 + 游标，不是函数嵌套。**
+
+```go
+func Timing() gin.HandlerFunc {
+    return func(c *gin.Context) {
+        start := time.Now()
+        c.Next()                       // 跑完下游所有 handler 才返回
+        slog.Info("done", "status", c.Writer.Status(), "took", time.Since(start))
+    }
+}
+```
+
+- `c.Next()` 之前 = 请求阶段；之后 = 响应阶段（洋葱模型）。
+- `c.Abort()` / `c.AbortWithStatusJSON()` 把游标拨到末尾，**但不会 return**——后面要自己 `return`。
+- `c.Writer.Status()` 直接拿状态码，stdlib 版要自己写 `statusRecorder` 包 ResponseWriter。
+- 启动日志里的 `(5 handlers)` = 全局 2 个 + 组 2 个 + handler 本身 1 个。
+
+**4. 路由组代替 `chain(...)`。**
+
+```go
+webhook := r.Group("/", requireKey, DecoupleContext(2*time.Minute))
+{
+    webhook.POST("/webhook-album", s.handleAlbum)   // 花括号只是普通代码块, 视觉分组
+}
+r.POST("/webhook-debug", requireKey, s.handleDebug) // 单路由挂中间件: 直接写在 handler 前
+```
+
+**5. `ShouldBind*` vs `Bind*`。** `Bind*` 失败会自动回 **纯文本** 400 并 Abort——响应形状不受控；
+API 服务一律用 `ShouldBind*`，自己决定怎么回。校验错误是 `validator.ValidationErrors`
+（一个 slice 类型），用 `errors.As(err, &verrs)` 捞出来，再按 `fe.StructNamespace()` 翻成人话。
+`binding` tag 会**递归**检查嵌套 struct（`DataSourceWebhook.Data.ID`）。
+
+**6. 改请求 ctx：直接替换 `c.Request`。**
+
+```go
+c.Request = c.Request.WithContext(ctx) // *gin.Context 全链共享, 下游自然看到
+c.Next()
+```
+
+**7. Engine 默认值里的几个坑（全部在 `Handler()` 里显式设了）：**
+
+| 默认 | 问题 | 我们的设置 |
+|---|---|---|
+| `HandleMethodNotAllowed = false` | 方法错回 404（stdlib `"POST /x"` 回 405） | `true` |
+| `ContextWithFallback = false` | 把 `c` 当 ctx 传下游会丢超时/values | `true`（兜底，代码仍显式传 `c.Request.Context()`） |
+| 信任所有代理 | `c.ClientIP()` 可被 `X-Forwarded-For` 伪造；debug 模式会警告 | `SetTrustedProxies(nil)` |
+| `NoRoute` 回纯文本 | 404 响应形状和其它错误不一致 | `r.NoRoute(...)` / `r.NoMethod(...)` 回 JSON |
+| `gin.Default()` | 自带 `gin.Logger()`（非 slog）+ `gin.Recovery()` | 用 `gin.New()` 自选 |
+
+**8. 模式是全局变量。** `gin.SetMode(gin.ReleaseMode)` 必须在 `gin.New()` 之前——放 `main`；
+测试里在 `TestMain` 设 `gin.TestMode` 静音路由表打印。debug 模式启动时打印的路由表很适合学习时看。
+
+**9. 行为差异：** stdlib 的 `"GET /"` 是**前缀匹配**（`GET /anything` 都落到 index），
+gin 的 `/` 是精确匹配，未知路径回 404——这次移植顺带"修正"了。
+
+**10. 依赖代价看得见：** `go.mod` 新增 2 个直接依赖（gin + validator）+ ~28 个间接依赖
+（sonic、quic-go、mongo-driver/bson……）。`go mod tidy` 后 `go.sum` 多了约 90 行。
+
+Python 对照：`c.Next()` ≈ Starlette 中间件里的 `response = await call_next(request)`；
+`r.Group(..., mw)` ≈ FastAPI `APIRouter(dependencies=[Depends(verify_key)])`；
+`binding:"required"` ≈ Pydantic 的必填字段（但 Go 只在你调 `ShouldBind*` 时才校验）。
+
 ---
 
 ## HTTP 客户端

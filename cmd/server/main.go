@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/gin-gonic/gin"
+
 	"github.com/tsinglinrain/yuriaudio2notion-go/internal/api"
 	"github.com/tsinglinrain/yuriaudio2notion-go/internal/config"
 	"github.com/tsinglinrain/yuriaudio2notion-go/internal/fanjiao"
@@ -34,6 +36,13 @@ func main() {
 		handler = slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})
 	}
 	slog.SetDefault(slog.New(handler))
+
+	// gin 有三种模式: debug (默认, 启动时打印路由表和各种 [GIN-debug] 警告) / release / test.
+	// 模式是**包级全局变量**, 必须在 gin.New() 之前设——所以放在 main 里, 而不是藏进 api 包.
+	// 生产环境切 release, 开发保留 debug, 能直接看到注册了哪些路由.
+	if !cfg.IsDev() {
+		gin.SetMode(gin.ReleaseMode)
+	}
 
 	// 组装依赖链：config → clients → service → api server
 	fjClient := fanjiao.New(cfg)

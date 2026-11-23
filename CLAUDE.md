@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 This repository is a **Go-language rewrite** of the Python project at `./YuriAudio2Notion/` — the user's first non-trivial Go project, used as a vehicle to learn Go while reproducing a known-good design.
 
 - **Module**: `github.com/tsinglinrain/yuriaudio2notion-go` (Go 1.25, initialized 2026-04-20)
-- **HTTP server**: stdlib `net/http` only (no framework; `chi` / `gin` were considered and rejected for being unnecessary at this scale)
+- **HTTP server**: `github.com/gin-gonic/gin` on branch `feat/gin` (learning exercise — user wants a gin foundation for future, larger backends). `main` stays on stdlib `net/http`; the trade-off analysis is in `learning.md` → *要不要换 gin？*. `*gin.Engine` is still served via a plain `http.Server`, so timeouts / graceful shutdown are unchanged.
 - **Notion**: raw `net/http` against the REST API (no SDK; `jomei/notionapi` was rejected because it pins `Notion-Version: 2022-06-28` and this project targets 2026-03-11)
 - **Concurrency**: `golang.org/x/sync/errgroup` for the parallel Fanjiao Album + CV fetch
 - **Logging**: `log/slog` (stdlib, structured) — text handler in dev, JSON in prod
@@ -91,7 +91,7 @@ Webhook 路由名 (`/webhook-album*` / `/webhook-audio*` / `/webhook-debug`) 与
 ├── internal/
 │   ├── api/               # HTTP server
 │   │   ├── server.go      # Server struct, routes, handlers
-│   │   ├── middleware.go  # VerifyAPIKey, LogRequests, chain
+│   │   ├── middleware.go  # gin.HandlerFunc: VerifyAPIKey, LogRequests, Recover, DecoupleContext
 │   │   └── payload.go     # Notion webhook payload structs
 │   ├── config/            # env-var loader (fail-fast on missing required)
 │   ├── fanjiao/           # Fanjiao API client + service + parsers
@@ -199,14 +199,14 @@ For partial-update endpoints, the helpers take an optional `wantedFields map[str
 
 | Python | Go (chosen) |
 |---|---|
-| FastAPI + uvicorn | stdlib `net/http` + custom `internal/api` package |
-| Pydantic models | plain structs with `json:"..."` tags (no separate validator; field-presence checks in handler) |
+| FastAPI + uvicorn | gin (`feat/gin`) / stdlib `net/http` (`main`), served by `http.Server` |
+| Pydantic models | plain structs with `json:"..."` tags; on `feat/gin` `c.ShouldBindJSON` + `binding:"required"` (go-playground/validator) for required fields, other checks in handler |
 | `httpx.AsyncClient` (singleton) | `*http.Client` reused, `Timeout` set explicitly |
 | `asyncio.gather` | `golang.org/x/sync/errgroup` (`g.Go(...)` + `g.Wait()`) |
 | `python-dotenv` + `os.getenv` | `github.com/joho/godotenv` + `os.Getenv`, parsed once into `Config` struct |
 | `notion-client` Python SDK | raw `net/http` (`internal/notion/client.go`) |
 | `StrEnum` for Notion field names | `type AlbumField string` + `const(...)` block |
-| `@decorator` for auth | middleware function `func(http.Handler) http.Handler` + `chain(...)` combinator |
+| `@decorator` for auth | `gin.HandlerFunc` middleware + `r.Group(...)` (on `main`: `func(http.Handler) http.Handler` + `chain(...)`) |
 | `logging` module | `log/slog` (stdlib, structured) |
 | `try/except` exception flow | explicit `if err != nil { return ... }` |
 

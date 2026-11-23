@@ -1,6 +1,6 @@
 // Package api 负责 HTTP 路由、中间件、handler。
 // 依赖 internal/fanjiao + internal/notion + internal/config，
-// 自己不持业务逻辑——只做"HTTP ↔ 业务层"的翻译。
+// 自己不持业务逻辑——只做"HTTP ↔ 业务层"的翻译。路由框架用 gin。
 package api
 
 // DataSourceWebhook 是 Notion 数据源按钮发来的 payload 外壳。
@@ -13,8 +13,12 @@ type DataSourceWebhook struct {
 }
 
 // DataSourcePayload 是 Notion 页面对象的简化视图。
+//
+// ID 上的 `binding:"required"` 是 gin 的校验 tag (底层是 go-playground/validator):
+// c.ShouldBindJSON 解码完会递归检查嵌套 struct, 空串 → 返回 validator.ValidationErrors.
+// 一个字段可以挂多个 tag, 用空格分隔: `json:"id" binding:"required"`.
 type DataSourcePayload struct {
-	ID         string               `json:"id"` // 页面 UUID
+	ID         string               `json:"id" binding:"required"` // 页面 UUID
 	Properties DataSourceProperties `json:"properties"`
 }
 
