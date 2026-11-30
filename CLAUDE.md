@@ -76,7 +76,10 @@ Webhook 路由名 (`/webhook-album*` / `/webhook-audio*` / `/webhook-debug`) 与
 .
 ├── CLAUDE.md              # this file
 ├── learning.md            # running Go learning log — append, don't rewrite
-├── README.md
+├── README.md              # English entry point: doc index + license
+├── LICENSE                # Apache-2.0
+├── docs/
+│   └── guide.md           # 中文使用指南 (quick start / env / endpoints / Docker / proxy)
 ├── Dockerfile             # multi-stage build, alpine runtime
 ├── compose.yml            # docker compose service def, mounts ./data for cover cache
 ├── .dockerignore
