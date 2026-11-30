@@ -72,3 +72,14 @@ $RECYCLE.BIN/
 .DS_Store
 .AppleDouble
 .LSOverride
+
+# 草稿
+draft
+
+# ====== 个人本地配置 ======
+# Claude Code 个人权限白名单（团队共享的放 .claude/settings.json）
+.claude/settings.local.json
+
+# simulate 用的真实 Notion webhook 样本（含真实 page/user/database ID）
+# 公开示例见 cmd/simulate/notion_webhook_info.example.json，复制一份改成自己的 ID 即可
+cmd/simulate/notion_webhook_info.json
