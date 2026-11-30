@@ -5,7 +5,10 @@
 //
 //	go run ./cmd/simulate <endpoint> <json_file>
 //	go run ./cmd/simulate /webhook-album payload.json
-//	go run ./cmd/simulate /webhook-audio ./notion_button/audio_payload.json
+//	go run ./cmd/simulate /webhook-audio cmd/simulate/notion_webhook_info.example.json
+//
+// 示例 payload 里的 Notion ID 都是占位符；本地调试时复制一份为
+// cmd/simulate/notion_webhook_info.json（已 gitignore）并填入真实 page ID。
 //
 // 从 .env 读取 API_KEY 和 PORT（缺省 5050）。
 package main
@@ -28,7 +31,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "  endpoint:  /webhook-album | /webhook-album-update | /webhook-audio | /webhook-audio-update | /webhook-debug")
 		fmt.Fprintln(os.Stderr, "  json_file: Notion webhook payload JSON 文件路径")
 		fmt.Fprintln(os.Stderr, "\nexample:")
-		fmt.Fprintln(os.Stderr, "  go run ./cmd/simulate /webhook-album notion_button/notion_webhook_info.json")
+		fmt.Fprintln(os.Stderr, "  go run ./cmd/simulate /webhook-album cmd/simulate/notion_webhook_info.example.json")
 		os.Exit(1)
 	}
 	endpoint := os.Args[1]
