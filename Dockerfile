@@ -2,7 +2,11 @@
 
 # ─── Build stage ────────────────────────────────────────────────────────────
 # golang:<ver>-alpine 体积小, 构建期不需要 glibc——CGO=0 静态编译时无所谓.
-FROM golang:1.25-alpine AS builder
+#
+# --platform=$BUILDPLATFORM: builder 永远跑在构建机的原生架构上 (CI 里是 amd64),
+# 由 Go 自己交叉编译出目标架构 (见下面 GOARCH=$TARGETARCH)。
+# 不加的话, 构建 linux/arm64 镜像时整个 go build 都要在 QEMU 模拟里跑, 慢 5~10 倍.
+FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS builder
 
 WORKDIR /src
 
@@ -17,10 +21,12 @@ COPY . .
 #   CGO_ENABLED=0      不链接 libc, 走纯 Go 的 net / os/user 等实现
 #   -trimpath          剥掉源码绝对路径, 二进制不暴露构建机器目录结构
 #   -ldflags "-s -w"   去掉 symbol table + DWARF 调试信息, 体积砍一半
-#   -X ...appVersion   把构建期 VERSION 注入 internal/api 里的 const, 用于 /health
+#   -X ...appVersion   把构建期 VERSION 注入 internal/api 里的 var (必须是 var, const 静默无效), 用于 /health
 #   -buildvcs=false    .git 被 .dockerignore 排除了, 别让 toolchain 警告 + 跳一次 no-op
+#   GOOS/GOARCH        TARGETOS / TARGETARCH 由 BuildKit 按 --platform 自动注入 (本地 build 时 = 本机架构)
 ARG VERSION=dev
-RUN CGO_ENABLED=0 GOOS=linux \
+ARG TARGETOS TARGETARCH
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
     go build \
         -trimpath \
         -buildvcs=false \

@@ -19,10 +19,13 @@ import (
 	"github.com/tsinglinrain/yuriaudio2notion-go/internal/notionfields"
 )
 
-// appVersion 是编译进二进制的版本号。要换成 git tag 注入，用：
+// appVersion 是编译进二进制的版本号，构建期用 -ldflags 注入：
 //
 //	go build -ldflags "-X 'github.com/.../internal/api.appVersion=$(git describe --tags)'"
-const appVersion = "0.1.0"
+//
+// 必须是 var 不能是 const：-X 只能改写包级 string 变量，对 const 静默无效。
+// 不注入时（go run / go test）就是 "dev"。
+var appVersion = "dev"
 
 // webhookTimeout 是有出站调用的 webhook 的总时长上限 (见 DecoupleContext)。
 const webhookTimeout = 2 * time.Minute

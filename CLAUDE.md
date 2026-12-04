@@ -80,6 +80,8 @@ Webhook 路由名 (`/webhook-album*` / `/webhook-audio*` / `/webhook-debug`) 与
 ├── LICENSE                # Apache-2.0
 ├── docs/
 │   └── guide.md           # 中文使用指南 (quick start / env / endpoints / Docker / proxy)
+├── .github/workflows/
+│   └── docker.yml         # CI: build linux/amd64+arm64 image, push to Docker Hub
 ├── Dockerfile             # multi-stage build, alpine runtime
 ├── compose.yml            # docker compose service def, mounts ./data for cover cache
 ├── .dockerignore
@@ -154,6 +156,18 @@ docker compose down -v                  # also nuke ./data (cover cache)
 ```
 
 `Dockerfile` is multi-stage (golang:1.25-alpine builder → alpine runtime, ~10MB final). The binary is statically linked (`CGO_ENABLED=0`) so the runtime image needs only `ca-certificates` for HTTPS. Cover cache lives in `/app/data/cover_cache.json`, mounted to `./data` on the host — without this volume, every container restart would create new orphan `file_upload_id`s in the Notion integration. Compose reads env vars from a sibling `.env` file (same `.env` you use for `go run ./cmd/server`); set `HTTPS_PROXY=http://host.docker.internal:7890` there to route through Clash on the host.
+
+The builder stage uses `FROM --platform=$BUILDPLATFORM` + `GOOS=$TARGETOS GOARCH=$TARGETARCH`, so multi-arch images cross-compile natively instead of running `go build` under QEMU. The `VERSION` build-arg is injected into `internal/api.appVersion` via `-ldflags -X` — it **must stay a `var`** (`-X` silently ignores `const`).
+
+### CI: Docker Hub image (`.github/workflows/docker.yml`)
+
+| Trigger | Result |
+|---|---|
+| push to `main` | push `latest` + `sha-<short>`; `VERSION=dev-<short sha>` |
+| push tag `v*.*.*` | push `X.Y.Z` + `X.Y` + `latest`; `VERSION=X.Y.Z` |
+| PR → `main` | build only (no login, no push) |
+
+Platforms `linux/amd64,linux/arm64`, layer cache in GHA (`type=gha`). Requires repo variable `DOCKERHUB_USERNAME` (variable, not secret — secrets get masked as `***` everywhere in logs, including the image name) and secret `DOCKERHUB_TOKEN` (Docker Hub PAT, Read & Write).
 
 ### Running against Notion API from China
 

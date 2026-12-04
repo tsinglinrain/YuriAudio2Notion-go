@@ -2205,7 +2205,7 @@ go build -ldflags="-s -w -X 包路径.变量名=值" ...
 
 ```go
 // internal/api/server.go
-const appVersion = "0.1.0"   // 缺省值, 直接 go run 时用
+var appVersion = "dev"   // 缺省值, 直接 go run 时用。必须是 var！见下方踩坑
 ```
 ```bash
 # 构建时覆盖
@@ -2213,7 +2213,21 @@ go build -ldflags="-X github.com/.../internal/api.appVersion=$(git describe --ta
 # 跑起来 /health 就返回 git tag, 不用改代码
 ```
 
-> 注意：`-X` 只能改**字符串类型**的 `var` 或 `const`，且必须用**全限定包路径**。
+> 注意：`-X` 只能改**包级、字符串类型的 `var`**（不能是 `const`），且必须用**全限定包路径**。
+
+#### 踩坑：`-X` 打在 `const` 上静默无效（2026-12-02）
+
+- **场景**：Dockerfile 一直传 `-X .../internal/api.appVersion=${VERSION}`，但 `appVersion` 声明成了 `const`。加 CI 自动构建镜像时才发现 `/health` 永远返回 `0.1.0`。
+- **报错**：**没有**。编译、链接都不报错，也没有 warning——这是最坑的地方。
+- **原因**：`const` 是编译期常量，编译器在每个使用处直接把值内联进去，链接期根本不存在一个"变量"可以给 linker 改写。`-X` 是 **linker** 的功能，只能改写数据段里的包级 `string` 变量。
+- **验证**（最小复现）：
+  ```go
+  const version = "0.1.0"   // go run -ldflags "-X main.version=1.2.3" → 0.1.0 ❌
+  var   version = "0.1.0"   // go run -ldflags "-X main.version=1.2.3" → 1.2.3 ✅
+  ```
+  注意别用 `grep 二进制` 验证：Go 会把整条 `-ldflags` 字符串记进 build info，`const` 版本的二进制里也能 grep 到注入值。
+- **解决**：`var appVersion = "dev"`。
+- **学到的规则**：要被 `-X` 注入的值一律 `var`；"静默无效"类配置要用**行为**验证（跑起来看输出），不能看构建日志。Python 没有对应概念——它的"常量"只是约定，没有编译期内联。
 
 ### `-trimpath` —— 不让二进制泄漏构建机器目录
 
@@ -2307,6 +2321,41 @@ HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
 
 `docker compose ps` 会显示 `healthy` / `unhealthy`；orchestrator (k8s/swarm) 也会用这个判断要不要重启。
 
+### 多架构镜像：`$BUILDPLATFORM` + Go 交叉编译（2026-12-02）
+
+CI 同时出 `linux/amd64` + `linux/arm64`（树莓派 / Oracle ARM / Apple Silicon 上的 Docker 都要 arm64）。BuildKit 自动提供一组 ARG：
+
+| ARG | 含义 | CI 里构建 arm64 时 |
+|---|---|---|
+| `BUILDPLATFORM` | 跑构建的机器 | `linux/amd64` |
+| `TARGETPLATFORM` / `TARGETOS` / `TARGETARCH` | 要产出的镜像平台 | `linux/arm64` / `linux` / `arm64` |
+
+```dockerfile
+FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS builder   # builder 用本机架构跑
+ARG TARGETOS TARGETARCH
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build ...  # Go 自己交叉编译
+```
+
+- 不加 `--platform=$BUILDPLATFORM`：builder 阶段按目标架构跑，arm64 的 `go build` 整个在 QEMU 模拟里执行，慢 5~10 倍。
+- 加了之后只有 runtime 阶段那条 `RUN apk add` 需要 QEMU，几秒钟。
+- 能这么玩的前提是 `CGO_ENABLED=0`：纯 Go 交叉编译只要改两个环境变量；开了 CGO 就得配目标架构的 C 交叉工具链。Python 镜像做不到这点（wheel 里的 C 扩展得在目标架构上装）。
+
+### GitHub Actions 自动构建推送（2026-12-02）
+
+`.github/workflows/docker.yml`，Docker 官方 action 四件套：
+
+| action | 作用 |
+|---|---|
+| `docker/metadata-action` | 从 git ref 算镜像 tag：tag `v1.2.3` → `1.2.3` / `1.2`；main → `latest`；所有 → `sha-xxxxxxx` |
+| `docker/login-action` | 登录 Docker Hub（PR 时跳过——fork 来的 PR 拿不到 secret，也不该推镜像） |
+| `docker/setup-buildx-action` (+ `setup-qemu-action`) | 多平台构建器 |
+| `docker/build-push-action` | 构建 + 推送；`cache-from/to: type=gha` 把 layer cache 存在 GitHub Actions cache 里 |
+
+- **不需要 `actions/checkout`**：build-push-action 默认用 Git context，BuildKit 直接按 commit 拉源码。
+- **用户名放 `vars`、token 放 `secrets`**：secret 的值会在日志里全局打码成 `***`，用户名设成 secret 的话日志里镜像名都变成 `***/yuriaudio2notion-go`。
+- **Docker Hub 用 Personal Access Token，不用密码**：可单独撤销、可限权限（Read & Write 够了）。
+- 发版流程：`git tag v0.2.0 && git push origin v0.2.0` → CI 推出 `:0.2.0` `:0.2` `:latest`，`/health` 返回 `0.2.0`。
+
 ### 学到的规则
 
 1. **Go 容器化默认开 `CGO_ENABLED=0`**——产物零依赖，runtime 选 alpine / distroless 都行。
@@ -2319,6 +2368,8 @@ HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
 8. **持久化数据走 volume，不烧进镜像**——`cover_cache.json` 这类运行时状态绝不能提交到镜像层。
 9. **生产镜像必须 USER 非 root**——`adduser -S` 一行的事。
 10. **HEALTHCHECK 用 alpine 自带的 busybox `wget`**——少一个 `apk add curl`。
+11. **`-X` 只认包级 `string` `var`**——打在 `const` 上静默无效，要跑起来验证。
+12. **多架构镜像用 `FROM --platform=$BUILDPLATFORM` + `GOOS/GOARCH=$TARGET*`**——Go 交叉编译，不在 QEMU 里编。
 
 ---
 

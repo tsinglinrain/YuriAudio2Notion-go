@@ -1,0 +1,90 @@
+# 构建 Docker 镜像并推送到 Docker Hub。
+#
+# 触发与产出:
+#   push 到 main       → <user>/yuriaudio2notion-go:latest + :sha-<7位commit>
+#   push tag v1.2.3    → :1.2.3 + :1.2 + :latest
+#   PR → main          → 只构建 (验证 Dockerfile 没坏), 不登录、不推送
+#   手动 (Actions 页)   → 同 push 到所选分支
+#
+# 需要在 GitHub 仓库 Settings → Secrets and variables → Actions 里配置:
+#   Variables: DOCKERHUB_USERNAME   Docker Hub 用户名 (用 variable 不用 secret:
+#                                   secret 会在日志里把所有出现的用户名打码成 ***, 镜像名也看不清)
+#   Secrets:   DOCKERHUB_TOKEN      Docker Hub → Account settings → Personal access tokens,
+#                                   权限 Read & Write
+name: docker
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# 最小权限: 构建只需要读代码 (Git context 拉源码用的就是这个 token)
+permissions:
+  contents: read
+
+# 同一分支连推几次, 只保留最新一次构建
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # 没配 variable 时 (如 fork 来的 PR) 退回 GitHub 用户名, 避免镜像名变成 "/yuriaudio2notion-go"
+  IMAGE: ${{ vars.DOCKERHUB_USERNAME || github.repository_owner }}/yuriaudio2notion-go
+
+jobs:
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      # 注入 /health 里的 version: tag 构建用 tag 去掉 v, 其余用 dev-<短 sha>
+      - name: Compute version
+        id: ver
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=dev-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Docker meta
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha
+            type=ref,event=pr
+
+      - name: Login to Docker Hub
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v4
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # Go 部分已经靠 $BUILDPLATFORM 交叉编译, QEMU 只用来跑 runtime 阶段那一条
+      # arm64 的 `apk add`, 几秒钟的事
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      # 不需要 actions/checkout: build-push-action 默认用 Git context,
+      # 由 BuildKit 直接按当前 commit 拉源码 (.dockerignore 照样生效)
+      - name: Build and push
+        uses: docker/build-push-action@v7
+        with:
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ steps.ver.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
