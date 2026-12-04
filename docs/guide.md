@@ -89,6 +89,27 @@ docker compose down -v            # 连 ./data 一起清掉
 
 镜像是 multi-stage build (`golang:1.25-alpine` → `alpine:3.20`),~10MB。`./data` 挂载是为了**持久化 cover cache**——见下。
 
+### 直接用 Docker Hub 上的镜像
+
+GitHub Actions (`.github/workflows/docker.yml`) 自动构建 `linux/amd64` + `linux/arm64` 镜像并推送到 Docker Hub:
+
+| 触发 | 镜像 tag |
+|---|---|
+| push 到 `main` | `latest`, `sha-<7位commit>` |
+| push tag `v1.2.3` | `1.2.3`, `1.2`, `latest` |
+| PR → `main` | 只构建不推送 |
+
+不想本地构建时,把 `compose.yml` 里的 `build:` 段删掉 (或直接用 `docker compose pull`),再 `docker compose up -d`。`/health` 返回的 `version` 就是镜像对应的版本 (tag 构建为 `1.2.3`,main 构建为 `dev-<sha>`)。
+
+发版:
+
+```bash
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+首次启用需要在 GitHub 仓库 Settings → Secrets and variables → Actions 配置 variable `DOCKERHUB_USERNAME` 和 secret `DOCKERHUB_TOKEN` (Docker Hub Personal Access Token,Read & Write 权限)。
+
 ## Cover cache
 
 Notion file_upload 创建后无法删除,重复上传会在 integration 存储里留孤儿。本服务把 `url → file_upload_id` 持久化到 `cover_cache.json` 避免重传。位置:

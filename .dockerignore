@@ -5,7 +5,8 @@
 .env
 .env.local
 .env.*.local
-.env.template  # 仅参考用, 镜像不需要
+# 仅参考用, 镜像不需要 (注释必须独占一行: .dockerignore 不支持行尾注释)
+.env.template
 
 # ── Git / IDE ──
 .git
@@ -48,6 +49,10 @@ README.md
 CLAUDE.md
 learning.md
 LICENSE
+docs/
+
+# ── CI ──
+.github/
 
 # ── Docker 自身 ──
 Dockerfile
