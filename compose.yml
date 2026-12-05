@@ -39,6 +39,13 @@ services:
       # 否则每次重启都会给 Notion 留一堆"孤儿" file_upload (integration 删不掉).
       - ./data:/app/data
     restart: unless-stopped
+    # 程序只写 stdout (12-factor), 存储/轮转交给 Docker.
+    # json-file 默认不限大小; 这里单文件 10MB, 最多 3 个, 旧的自动删 → 上限约 30MB.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     # 让宿主机 host.docker.internal 解析为宿主, Linux 上需要这个 (Mac/Win 自动有)
     extra_hosts:
       - "host.docker.internal:host-gateway"
